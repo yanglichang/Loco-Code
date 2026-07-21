@@ -1,0 +1,47 @@
+<idea-plugin>
+    <id>com.llmidea.completion</id>
+    <name>LLM Idea Completion</name>
+    <vendor email="dev@local" url="https://local">Local</vendor>
+
+    <description><![CDATA[
+        Local llama.cpp-powered inline code completion for JetBrains IDEs.
+        Connects to a local llama-server (Qwen2.5-Coder 7B + speculative draft)
+        and provides ghost-text suggestions at the cursor.
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <!-- 应用级服务:统一持有 LlamaClient、连接状态机和熔断/退避。 -->
+        <applicationService
+            serviceImplementation="com.llmidea.completion.conn.LlamaConnectionService"/>
+        <applicationConfigurable
+            parentId="tools"
+            instance="com.llmidea.completion.config.CompletionConfigurable"
+            id="com.llmidea.completion.config"
+            displayName="LLM Idea Completion"
+            nonDefaultProject="true"/>
+        <!-- 233 平台 EP:com.intellij.inline.completion.provider;
+             id 必须与 LlamaCompletionProvider.id 一致 -->
+        <inline.completion.provider
+            id="com.llmidea.completion.completion.LlamaCompletionProvider"
+            implementation="com.llmidea.completion.completion.LlamaCompletionProvider"/>
+
+        <!-- 手动补全失败提示用,2023.3 起用 notificationGroup 扩展点注册。 -->
+        <notificationGroup id="LlmIdea" displayType="BALLOON"/>
+
+        <!-- 状态栏连接状态指示器。 -->
+        <statusBarWidgetFactory id="LlmIdea.ConnectionWidget"
+                                implementation="com.llmidea.completion.conn.ConnectionStatusBarWidgetFactory"/>
+    </extensions>
+
+    <actions>
+        <action id="LlmIdea.TriggerCompletion"
+                class="com.llmidea.completion.action.TriggerCompletionAction"
+                text="Trigger LLM Completion"
+                description="Manually request an inline completion at the cursor">
+            <!-- 修饰符必须小写(alt),否则 action 注册报 "first-keystroke has invalid value" -->
+            <keyboard-shortcut keymap="$default" first-keystroke="alt BACK_SLASH"/>
+        </action>
+    </actions>
+</idea-plugin>

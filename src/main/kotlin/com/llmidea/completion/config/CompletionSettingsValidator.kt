@@ -1,0 +1,130 @@
+package com.llmidea.completion.config
+
+import com.intellij.openapi.options.ConfigurationException
+import java.net.URI
+
+/**
+ * 配置校验器(纯函数,便于单测)。
+ *
+ * 输入是 UI 文本字段原值,输出是已校验的、可安全写回 [CompletionSettings] 的值集合。
+ * 任一字段非法时抛出 [ConfigurationException],消息指明具体字段和原因;
+ * 调用方应在全部校验通过后再统一写回,避免半提交状态。
+ */
+object CompletionSettingsValidator {
+
+    /**
+     * 校验并解析全部字段。任一非法即抛 [ConfigurationException]。
+     */
+    @Throws(ConfigurationException::class)
+    fun validate(
+        serverUrl: String,
+        temperature: String,
+        nPredict: String,
+        debounceMs: String,
+        prefixChars: String,
+        suffixChars: String,
+        contextChars: String,
+        maxFileChars: String,
+        disabledLanguages: String
+    ): ValidatedSettings {
+        val url = serverUrl.trim()
+        if (url.isEmpty()) {
+            throw ConfigurationException("Server URL 不能为空")
+        }
+        try {
+            val uri = URI(url)
+            val host = uri.host
+            if (!uri.isAbsolute || (uri.scheme != "http" && uri.scheme != "https") || host.isNullOrBlank()) {
+                throw ConfigurationException("Server URL 必须是合法的 http(s) 绝对地址,且包含 host")
+            }
+        } catch (_: Exception) {
+            throw ConfigurationException("Server URL 格式非法,必须是 http(s)://host[:port]")
+        }
+
+        val temp = temperature.trim().toDoubleOrNull()
+            ?: throw ConfigurationException("Temperature 必须是数字")
+        if (temp.isNaN() || temp.isInfinite()) {
+            throw ConfigurationException("Temperature 不能是 NaN 或 Infinity")
+        }
+        if (temp < CompletionSettings.MIN_TEMPERATURE || temp > CompletionSettings.MAX_TEMPERATURE) {
+            throw ConfigurationException(
+                "Temperature 必须在 ${CompletionSettings.MIN_TEMPERATURE}~${CompletionSettings.MAX_TEMPERATURE} 之间"
+            )
+        }
+
+        val np = nPredict.trim().toIntOrNull()
+            ?: throw ConfigurationException("n_predict 必须是整数")
+        if (np < CompletionSettings.MIN_N_PREDICT || np > CompletionSettings.MAX_N_PREDICT) {
+            throw ConfigurationException(
+                "n_predict 必须在 ${CompletionSettings.MIN_N_PREDICT}~${CompletionSettings.MAX_N_PREDICT} 之间"
+            )
+        }
+
+        val db = debounceMs.trim().toIntOrNull()
+            ?: throw ConfigurationException("Debounce 必须是整数(ms)")
+        if (db < CompletionSettings.MIN_DEBOUNCE_MS || db > CompletionSettings.MAX_DEBOUNCE_MS) {
+            throw ConfigurationException(
+                "Debounce 必须在 ${CompletionSettings.MIN_DEBOUNCE_MS}~${CompletionSettings.MAX_DEBOUNCE_MS} ms 之间"
+            )
+        }
+
+        val pre = prefixChars.trim().toIntOrNull()
+            ?: throw ConfigurationException("Prefix chars 必须是整数")
+        val suf = suffixChars.trim().toIntOrNull()
+            ?: throw ConfigurationException("Suffix chars 必须是整数")
+        if (pre < 0) throw ConfigurationException("Prefix chars 不能为负")
+        if (suf < 0) throw ConfigurationException("Suffix chars 不能为负")
+        if (pre == 0 && suf == 0) {
+            throw ConfigurationException("Prefix chars 与 Suffix chars 不能同时为 0")
+        }
+
+        val ctx = contextChars.trim().toIntOrNull()
+            ?: throw ConfigurationException("Context chars 必须是整数")
+        if (ctx < CompletionSettings.MIN_CONTEXT_CHARS || ctx > CompletionSettings.MAX_CONTEXT_CHARS) {
+            throw ConfigurationException(
+                "Context chars 必须在 ${CompletionSettings.MIN_CONTEXT_CHARS}~${CompletionSettings.MAX_CONTEXT_CHARS} 之间"
+            )
+        }
+
+        val mfc = maxFileChars.trim().toIntOrNull()
+            ?: throw ConfigurationException("Max file chars 必须是整数")
+        if (mfc < CompletionSettings.MIN_MAX_FILE_CHARS || mfc > CompletionSettings.MAX_MAX_FILE_CHARS) {
+            throw ConfigurationException(
+                "Max file chars 必须在 ${CompletionSettings.MIN_MAX_FILE_CHARS}~${CompletionSettings.MAX_MAX_FILE_CHARS} 之间"
+            )
+        }
+
+        val langs = disabledLanguages.trim()
+        // 简单清洗:小写、去空白,非字母数字/逗号字符拒绝,避免注入异常语言 ID。
+        if (langs.any { c -> !(c.isLetterOrDigit() || c == ',' || c.isWhitespace() || c == '_' || c == '-') }) {
+            throw ConfigurationException("禁用语言列表只能含字母、数字、逗号和空格")
+        }
+
+        return ValidatedSettings(
+            serverUrl = url,
+            temperature = temp,
+            nPredict = np,
+            debounceMs = db,
+            prefixChars = pre,
+            suffixChars = suf,
+            contextChars = ctx,
+            maxFileChars = mfc,
+            disabledLanguages = langs
+        )
+    }
+}
+
+/**
+ * 通过校验、可直接写回 [CompletionSettings] 的值集合。
+ */
+data class ValidatedSettings(
+    val serverUrl: String,
+    val temperature: Double,
+    val nPredict: Int,
+    val debounceMs: Int,
+    val prefixChars: Int,
+    val suffixChars: Int,
+    val contextChars: Int,
+    val maxFileChars: Int,
+    val disabledLanguages: String
+)
