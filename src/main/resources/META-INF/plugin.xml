@@ -15,6 +15,9 @@
         <!-- 应用级服务:统一持有 LlamaClient、连接状态机和熔断/退避。 -->
         <applicationService
             serviceImplementation="com.llmidea.completion.conn.LlamaConnectionService"/>
+        <!-- 第五阶段:API key 安全存储(走系统 keystore,不落盘 XML) -->
+        <applicationService
+            serviceImplementation="com.llmidea.completion.config.ApiKeyStore"/>
         <applicationConfigurable
             parentId="tools"
             instance="com.llmidea.completion.config.CompletionConfigurable"

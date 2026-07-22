@@ -36,4 +36,31 @@ object ContextBudget {
         val effSuffix = suffixWant.coerceAtMost((budget - effPrefix).coerceAtLeast(0))
         return effPrefix to effSuffix
     }
+
+    /**
+     * 在总预算内分配跨文件上下文 / prefix / suffix(第四阶段)。
+     *
+     * 优先级:crossFile > prefix > suffix。crossFile 先满足,余量给 prefix,
+     * 再余量给 suffix。
+     *
+     * @param crossFileWant 期望的跨文件上下文字符数
+     * @param prefixWant    用户期望的 prefix 字符数
+     * @param suffixWant    用户期望的 suffix 字符数
+     * @param budget        [totalBudget] 的结果
+     * @return (effCrossFile, effPrefix, effSuffix),均 >= 0 且和 <= budget
+     */
+    fun allocateWithCrossFile(
+        crossFileWant: Int,
+        prefixWant: Int,
+        suffixWant: Int,
+        budget: Int
+    ): Triple<Int, Int, Int> {
+        require(crossFileWant >= 0 && prefixWant >= 0 && suffixWant >= 0 && budget >= 0)
+        if (budget == 0) return Triple(0, 0, 0)
+        val effCrossFile = crossFileWant.coerceAtMost(budget)
+        val remaining1 = (budget - effCrossFile).coerceAtLeast(0)
+        val effPrefix = prefixWant.coerceAtMost(remaining1)
+        val effSuffix = suffixWant.coerceAtMost((remaining1 - effPrefix).coerceAtLeast(0))
+        return Triple(effCrossFile, effPrefix, effSuffix)
+    }
 }

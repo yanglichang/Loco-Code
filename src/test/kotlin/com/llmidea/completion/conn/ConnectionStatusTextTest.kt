@@ -9,20 +9,20 @@ class ConnectionStatusTextTest {
     @Test
     fun `ready shows check`() {
         val (text, _) = ConnectionStatusText.describe(ConnectionStatus(ConnectionState.READY))
-        assertEquals("Llama ✓", text)
+        assertEquals("LLM ✓", text)
     }
 
     @Test
     fun `connecting shows spinner`() {
         val (text, _) = ConnectionStatusText.describe(ConnectionStatus(ConnectionState.CONNECTING))
-        assertEquals("Llama ⟳", text)
+        assertEquals("LLM ⟳", text)
     }
 
     @Test
     fun `offline shows cross and reason`() {
         val st = ConnectionStatus(ConnectionState.OFFLINE, lastErrorCategory = ErrorCategory.OFFLINE, lastReason = "connect refused")
         val (text, tip) = ConnectionStatusText.describe(st)
-        assertEquals("Llama ✗", text)
+        assertEquals("LLM ✗", text)
         assertTrue(tip.contains("connect refused"))
     }
 
@@ -44,6 +44,6 @@ class ConnectionStatusTextTest {
         val (text, _) = ConnectionStatusText.describe(
             ConnectionStatus(ConnectionState.ERROR, lastReason = "协议错误")
         )
-        assertEquals("Llama ⚠", text)
+        assertEquals("LLM ⚠", text)
     }
 }

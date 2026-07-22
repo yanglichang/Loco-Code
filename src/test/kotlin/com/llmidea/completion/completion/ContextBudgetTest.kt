@@ -47,4 +47,59 @@ class ContextBudgetTest {
         assertEquals(0, p)
         assertEquals(0, s)
     }
+
+    // ===== 第四阶段:allocateWithCrossFile =====
+
+    @Test
+    fun `allocateWithCrossFile crossFile first then prefix then suffix`() {
+        val (cf, p, s) = ContextBudget.allocateWithCrossFile(2000, 6000, 2000, 9000)
+        assertEquals(2000, cf)
+        assertEquals(6000, p)
+        assertEquals(1000, s)
+    }
+
+    @Test
+    fun `allocateWithCrossFile crossFile clamped to budget`() {
+        val (cf, p, s) = ContextBudget.allocateWithCrossFile(10000, 6000, 2000, 5000)
+        assertEquals(5000, cf)
+        assertEquals(0, p)
+        assertEquals(0, s)
+    }
+
+    @Test
+    fun `allocateWithCrossFile prefix clamped to remainder`() {
+        val (cf, p, s) = ContextBudget.allocateWithCrossFile(2000, 6000, 2000, 7000)
+        assertEquals(2000, cf)
+        assertEquals(5000, p)
+        assertEquals(0, s)
+    }
+
+    @Test
+    fun `allocateWithCrossFile zero budget yields zeros`() {
+        val (cf, p, s) = ContextBudget.allocateWithCrossFile(100, 100, 100, 0)
+        assertEquals(0, cf)
+        assertEquals(0, p)
+        assertEquals(0, s)
+    }
+
+    @Test
+    fun `allocateWithCrossFile zero crossFile falls back to prefix first`() {
+        val (cf, p, s) = ContextBudget.allocateWithCrossFile(0, 6000, 2000, 7000)
+        assertEquals(0, cf)
+        assertEquals(6000, p)
+        assertEquals(1000, s)
+    }
+
+    @Test
+    fun `allocateWithCrossFile negative rejected`() {
+        assertFailsWith<IllegalArgumentException> {
+            ContextBudget.allocateWithCrossFile(-1, 100, 100, 100)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ContextBudget.allocateWithCrossFile(100, -1, 100, 100)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ContextBudget.allocateWithCrossFile(100, 100, 100, -1)
+        }
+    }
 }

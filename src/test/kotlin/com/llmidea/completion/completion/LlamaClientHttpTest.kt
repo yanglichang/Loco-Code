@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.net.InetSocketAddress
@@ -12,6 +13,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.test.assertIs
 
@@ -152,5 +154,193 @@ class LlamaClientHttpTest {
         val elapsed = System.currentTimeMillis() - started
         assertTrue(threw || job.isCancelled, "协程应被取消")
         assertTrue(elapsed < 2500, "取消应在 2.5s 内完成,实际 ${elapsed}ms")
+    }
+
+    // ===== 第四阶段:stop tokens 参数化 =====
+
+    @Test
+    fun `default stop tokens sends newline newline in request body`() = runBlocking {
+        var capturedBody: String? = null
+        val url = startServer { ex ->
+            capturedBody = String(ex.requestBody.readAllBytes(), Charsets.UTF_8)
+            val bytes = """{"content":"x"}""".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+            ex.close()
+        }
+        client().complete("prompt", params(url))
+        assertNotNull(capturedBody)
+        assertTrue(capturedBody!!.contains("\"stop\":[\"\\n\\n\"]"), "默认应发送 stop=[\\n\\n]")
+    }
+
+    @Test
+    fun `single line stop tokens sends single newline in request body`() = runBlocking {
+        var capturedBody: String? = null
+        val url = startServer { ex ->
+            capturedBody = String(ex.requestBody.readAllBytes(), Charsets.UTF_8)
+            val bytes = """{"content":"x"}""".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+            ex.close()
+        }
+        val singleLineParams = CompletionCallParams(
+            serverUrl = url,
+            nPredict = 32,
+            temperature = 0.0,
+            stopTokens = listOf("\n")
+        )
+        client().complete("prompt", singleLineParams)
+        assertNotNull(capturedBody)
+        assertTrue(capturedBody!!.contains("\"stop\":[\"\\n\"]"), "SINGLE_LINE 应发送 stop=[\\n]")
+    }
+
+    // ===== 第四阶段:cache_prompt =====
+
+    @Test
+    fun `cache_prompt true sent in request body when cachePrompt enabled`() = runBlocking {
+        var capturedBody: String? = null
+        val url = startServer { ex ->
+            capturedBody = String(ex.requestBody.readAllBytes(), Charsets.UTF_8)
+            val bytes = """{"content":"x"}""".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+            ex.close()
+        }
+        val cacheParams = CompletionCallParams(
+            serverUrl = url,
+            nPredict = 32,
+            temperature = 0.0,
+            cachePrompt = true
+        )
+        client().complete("prompt", cacheParams)
+        assertNotNull(capturedBody)
+        assertTrue(
+            capturedBody!!.contains("\"cache_prompt\":true"),
+            "cachePrompt=true 时请求体应包含 cache_prompt:true"
+        )
+    }
+
+    @Test
+    fun `cache_prompt false sent in request body when setting disabled`() = runBlocking {
+        var capturedBody: String? = null
+        val url = startServer { ex ->
+            capturedBody = String(ex.requestBody.readAllBytes(), Charsets.UTF_8)
+            val bytes = """{"content":"x"}""".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+            ex.close()
+        }
+        // 默认 cachePrompt=false
+        client().complete("prompt", params(url))
+        assertNotNull(capturedBody)
+        assertTrue(
+            capturedBody!!.contains("\"cache_prompt\":false"),
+            "cachePrompt=false 时请求体应包含 cache_prompt:false"
+        )
+    }
+
+    // ===== 第四阶段:流式补全 =====
+
+    /**
+     * SSE 流式服务端:把所有 SSE 事件一次性写入(带 Content-Length),
+     * 避免分块传输在测试 HttpServer 下导致 ofLines 永不结束的问题。
+     */
+    private fun sseChunks(chunks: List<String>, finalStop: Boolean = true): (HttpExchange) -> Unit = { ex ->
+        val sb = StringBuilder()
+        for (chunk in chunks) {
+            sb.append("data: ").append(chunk).append("\n\n")
+        }
+        if (finalStop) {
+            sb.append("data: {\"content\":\"\",\"stop\":true}\n\n")
+        }
+        val bytes = sb.toString().toByteArray(Charsets.UTF_8)
+        ex.responseHeaders.set("Content-Type", "text/event-stream")
+        ex.sendResponseHeaders(200, bytes.size.toLong())
+        ex.responseBody.use { it.write(bytes) }
+        ex.close()
+    }
+
+    @Test
+    fun `streaming emits tokens in order then Done`() = runBlocking {
+        val url = startServer(sseChunks(listOf(
+            """{"content":"hel","stop":false}""",
+            """{"content":"lo","stop":false}""",
+            """{"content":" world","stop":false}"""
+        )))
+        val events = client().completeStreaming("prompt", params(url)).toList()
+        // 应为:Token("hel"), Token("lo"), Token(" world"), Done
+        assertEquals(4, events.size)
+        assertIs<StreamingEvent.Token>(events[0])
+        assertEquals("hel", (events[0] as StreamingEvent.Token).content)
+        assertIs<StreamingEvent.Token>(events[1])
+        assertEquals("lo", (events[1] as StreamingEvent.Token).content)
+        assertIs<StreamingEvent.Token>(events[2])
+        assertEquals(" world", (events[2] as StreamingEvent.Token).content)
+        assertIs<StreamingEvent.Done>(events[3])
+    }
+
+    @Test
+    fun `streaming empty content chunks skipped`() = runBlocking {
+        val url = startServer(sseChunks(listOf(
+            """{"content":"","stop":false}""",
+            """{"content":"x","stop":false}""",
+            """{"content":"","stop":false}"""
+        )))
+        val events = client().completeStreaming("prompt", params(url)).toList()
+        // 空 content 不 emit Token,只应有:Token("x"), Done
+        assertEquals(2, events.size)
+        assertIs<StreamingEvent.Token>(events[0])
+        assertEquals("x", (events[0] as StreamingEvent.Token).content)
+        assertIs<StreamingEvent.Done>(events[1])
+    }
+
+    @Test
+    fun `streaming immediately done with no tokens`() = runBlocking {
+        val url = startServer(sseChunks(emptyList(), finalStop = true))
+        val events = client().completeStreaming("prompt", params(url)).toList()
+        assertEquals(1, events.size)
+        assertIs<StreamingEvent.Done>(events[0])
+    }
+
+    @Test
+    fun `streaming non 200 returns HttpError`() = runBlocking {
+        val url = startServer(status(500, "boom"))
+        val events = client().completeStreaming("prompt", params(url)).toList()
+        assertEquals(1, events.size)
+        val err = assertIs<StreamingEvent.HttpError>(events[0])
+        assertEquals(500, err.code)
+    }
+
+    @Test
+    fun `streaming broken SSE line skipped not fatal`() = runBlocking {
+        val url = startServer(sseChunks(listOf(
+            """{"content":"ok","stop":false}""",
+            "{not valid json",
+            """{"content":"!","stop":false}"""
+        )))
+        val events = client().completeStreaming("prompt", params(url)).toList()
+        // 损坏行被跳过,应得:Token("ok"), Token("!"), Done
+        assertEquals(3, events.size)
+        assertIs<StreamingEvent.Token>(events[0])
+        assertEquals("ok", (events[0] as StreamingEvent.Token).content)
+        assertIs<StreamingEvent.Token>(events[1])
+        assertEquals("!", (events[1] as StreamingEvent.Token).content)
+        assertIs<StreamingEvent.Done>(events[2])
+    }
+
+    @Test
+    fun `streaming sends stream true in request body`() = runBlocking {
+        var capturedBody: String? = null
+        val url = startServer { ex ->
+            capturedBody = String(ex.requestBody.readAllBytes(), Charsets.UTF_8)
+            val bytes = "data: {\"content\":\"x\",\"stop\":true}\n\n".toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.set("Content-Type", "text/event-stream")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+            ex.close()
+        }
+        client().completeStreaming("prompt", params(url)).toList()
+        assertNotNull(capturedBody)
+        assertTrue(capturedBody!!.contains("\"stream\":true"), "流式请求应发送 stream:true")
     }
 }

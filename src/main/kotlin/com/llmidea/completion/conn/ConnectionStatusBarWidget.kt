@@ -4,11 +4,16 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.wm.StatusBar
 import com.intellij.openapi.wm.StatusBarWidget
 import com.intellij.openapi.wm.StatusBarWidgetFactory
+import com.intellij.openapi.ui.popup.JBPopupFactory
+import com.intellij.openapi.ui.popup.PopupStep
+import com.intellij.openapi.ui.popup.util.BaseListPopupStep
 import com.intellij.util.Consumer
+import com.intellij.ui.awt.RelativePoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import java.awt.Point
 import java.awt.event.MouseEvent
 
 /**
@@ -37,9 +42,15 @@ class ConnectionStatusBarWidgetFactory : StatusBarWidgetFactory {
 }
 
 /**
- * 连接状态 widget。文本反映当前状态,点击:
- *  - 离线/错误/熔断 → 重置熔断并重试探活;
- *  - 其它 → 打开设置页。
+ * 连接状态 widget。文本反映当前状态。
+ *
+ * 点击弹出菜单:
+ *  - 启动大模型(执行启动脚本,等待加载后探活)
+ *  - 停止大模型(执行停止脚本,置 OFFLINE)
+ *  - 重试连接(重置熔断并探活)
+ *  - 打开设置…
+ *
+ * 启停脚本未配置时相应菜单项不可用。
  */
 class ConnectionStatusBarWidget(
     private val project: Project?,
@@ -48,7 +59,7 @@ class ConnectionStatusBarWidget(
 
     private var statusBar: StatusBar? = null
     @Volatile private var text: String = "Llama …"
-    @Volatile private var tooltip: String = "LLM 补全:初始化中"
+    @Volatile private var tooltip: String = "LLM 补全:初始化中(点击启动/停止/设置)"
     private var collectorJob: Job? = null
 
     override fun ID(): String = "LlmIdea.ConnectionWidget"
@@ -73,17 +84,90 @@ class ConnectionStatusBarWidget(
     override fun getTooltipText(): String = tooltip
     override fun getAlignment(): Float = java.awt.Component.CENTER_ALIGNMENT
 
+    /**
+     * 点击时显示弹窗菜单:启动 / 停止 / 重试 / 设置。
+     */
     override fun getClickConsumer(): Consumer<MouseEvent> = Consumer { e ->
-        if (project == null) return@Consumer
-        val st = LlamaConnectionService.instance.status.value
-        when (st.state) {
-            ConnectionState.OFFLINE, ConnectionState.ERROR -> {
-                // 重置熔断并立即重试探活。
-                LlamaConnectionService.instance.resetCircuit()
-                val cs = scope
-                if (cs != null) cs.launch { LlamaConnectionService.instance.probe() }
+        showPopup(e)
+    }
+
+    private fun showPopup(e: MouseEvent) {
+        val service = LlamaConnectionService.instance
+        val st = service.status.value
+        val items = mutableListOf<String>()
+        val actions = mutableMapOf<String, () -> Unit>()
+
+        // 启动:未在运行/离线时显示
+        items.add("启动大模型")
+        actions["启动大模型"] = {
+            runBackground("启动大模型") {
+                val msg = service.startModel()
+                notify(msg)
             }
-            else -> openSettings(project, e)
+        }
+
+        // 停止:已连接时显示
+        items.add("停止大模型")
+        actions["停止大模型"] = {
+            runBackground("停止大模型") {
+                val msg = service.stopModel()
+                notify(msg)
+            }
+        }
+
+        // 重试连接:离线/错误时显示
+        if (st.state == ConnectionState.OFFLINE || st.state == ConnectionState.ERROR) {
+            items.add("重试连接")
+            actions["重试连接"] = {
+                service.resetCircuit()
+                runBackground("重试连接") {
+                    service.probe()
+                }
+            }
+        }
+
+        items.add("打开设置…")
+        actions["打开设置…"] = {
+            if (project != null) {
+                com.intellij.openapi.options.ShowSettingsUtil.getInstance()
+                    .showSettingsDialog(project, com.llmidea.completion.config.CompletionConfigurable::class.java)
+            }
+        }
+
+        val step = object : BaseListPopupStep<String>("LLM 补全", items) {
+            override fun onChosen(selectedValue: String?, finalChoice: Boolean): PopupStep<String>? {
+                if (selectedValue != null) {
+                    actions[selectedValue]?.invoke()
+                }
+                return null as PopupStep<String>?
+            }
+        }
+
+        val popup = JBPopupFactory.getInstance().createListPopup(step)
+        val component = e.component ?: return
+        // popup 在显示前 size 为 null,用固定偏移上移到点击位置上方
+        val height = popup.size?.height ?: 100
+        val point = Point(0, -height)
+        popup.show(RelativePoint(component, point))
+    }
+
+    /**
+     * 在后台协程中执行 [block];无 scope 时跳过(理论上不会发生)。
+     */
+    private fun runBackground(title: String, block: suspend () -> Unit) {
+        val cs = scope ?: return
+        cs.launch { block() }
+    }
+
+    /**
+     * 通知:把 [msg] 写入 IDE 通知组,供用户看到脚本执行结果。
+     */
+    private fun notify(msg: String) {
+        com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater {
+            com.intellij.notification.NotificationGroupManager.getInstance()
+                .getNotificationGroup("LlmIdea")
+                .createNotification("LLM 补全", msg, com.intellij.notification.NotificationType.INFORMATION)
+                .notify(project)
         }
     }
 
@@ -97,12 +181,5 @@ class ConnectionStatusBarWidget(
         text = t
         tooltip = tip
         statusBar?.updateWidget(ID())
-    }
-
-    companion object {
-        internal fun openSettings(project: Project, e: MouseEvent) {
-            com.intellij.openapi.options.ShowSettingsUtil.getInstance()
-                .showSettingsDialog(project, com.llmidea.completion.config.CompletionConfigurable::class.java)
-        }
     }
 }

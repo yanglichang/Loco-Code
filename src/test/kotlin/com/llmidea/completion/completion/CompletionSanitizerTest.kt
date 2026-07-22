@@ -113,4 +113,121 @@ class CompletionSanitizerTest {
         // 结果不应包含孤立代理项:校验可被 toCharArray 后再 String 往返正常
         assertEquals(out, String(out.toCharArray()))
     }
+
+    // ===== 第四阶段:maxLines 参数化 =====
+
+    @Test
+    fun `maxLines parameter caps output at 1 line`() {
+        val raw = "line1\nline2\nline3"
+        val out = CompletionSanitizer.sanitize(raw, maxLines = 1)
+        assertEquals("line1", out)
+    }
+
+    @Test
+    fun `maxLines parameter caps output at 2 lines`() {
+        val raw = "a\nb\nc\nd\ne"
+        val out = CompletionSanitizer.sanitize(raw, maxLines = 2)
+        assertEquals("a\nb", out)
+    }
+
+    @Test
+    fun `maxLines larger than actual lines leaves untouched`() {
+        val raw = "only\none\ntwo"
+        val out = CompletionSanitizer.sanitize(raw, maxLines = 64)
+        assertEquals("only\none\ntwo", out)
+    }
+
+    @Test
+    fun `maxLines parameter default equals MAX_LINES constant`() {
+        val raw = (1..100).joinToString("\n") { "l$it" }
+        val withDefault = CompletionSanitizer.sanitize(raw)
+        val withExplicit = CompletionSanitizer.sanitize(raw, maxLines = 64)
+        assertEquals(withDefault, withExplicit)
+    }
+
+    // ===== 第四阶段:流式增量清洗 =====
+
+    @Test
+    fun `incrementalClean strips special tokens`() {
+        assertEquals("foo", CompletionSanitizer.incrementalClean("<|fim_prefix|>foo"))
+        assertEquals("foobar", CompletionSanitizer.incrementalClean("foo<|fim_middle|>bar"))
+    }
+
+    @Test
+    fun `incrementalClean preserves leading indentation`() {
+        assertEquals("    return 1", CompletionSanitizer.incrementalClean("    return 1"))
+    }
+
+    @Test
+    fun `incrementalClean removes control chars`() {
+        assertEquals("ab", CompletionSanitizer.incrementalClean("a\u0000b"))
+    }
+
+    @Test
+    fun `incrementalClean normalizes crlf to lf`() {
+        assertEquals("a\nb", CompletionSanitizer.incrementalClean("a\r\nb"))
+    }
+
+    @Test
+    fun `incrementalClean does NOT do suffix dedup`() {
+        // 增量清洗不去重 suffix,即便末尾与某 suffix 重叠也原样保留
+        assertEquals("foo()", CompletionSanitizer.incrementalClean("foo()"))
+    }
+
+    @Test
+    fun `incrementalClean does NOT cap lines`() {
+        // 100 行不被截断(最终 sanitize 才截)
+        val raw = (1..100).joinToString("\n") { "l$it" }
+        val out = CompletionSanitizer.incrementalClean(raw)
+        assertEquals(100, out.split('\n').size)
+    }
+
+    @Test
+    fun `incrementalClean empty input`() {
+        assertEquals("", CompletionSanitizer.incrementalClean(""))
+    }
+
+    @Test
+    fun `incrementalClean holds partial special token until complete`() {
+        // 跨 chunk:先到 "<|fim_" 时暂不展示,完整标记到达后一起清掉
+        assertEquals("", CompletionSanitizer.incrementalClean("<|fim_"))
+        assertEquals("foo", CompletionSanitizer.incrementalClean("<|fim_prefix|>foo"))
+    }
+
+    @Test
+    fun `streaming deltas append each token exactly once`() {
+        val chunks = listOf(
+            "((RuntimePlayerInfo)",
+            " Objects.requireNonNull(",
+            "NetSessionContextHolder.getSynRData()))",
+            ".getRuntimeTableInfoArray()"
+        )
+        var accumulated = ""
+        var emitted = ""
+
+        for (chunk in chunks) {
+            accumulated += chunk
+            val delta = CompletionSanitizer.incrementalDelta(accumulated, emitted)
+            assertEquals(chunk, delta)
+            emitted += delta.orEmpty()
+        }
+
+        assertEquals(chunks.joinToString(""), emitted)
+    }
+
+    @Test
+    fun `streaming delta holds split special token without duplicating text`() {
+        val chunks = listOf("foo<", "|fim_", "middle|>", "bar")
+        var accumulated = ""
+        var emitted = ""
+
+        for (chunk in chunks) {
+            accumulated += chunk
+            val delta = CompletionSanitizer.incrementalDelta(accumulated, emitted)
+            assertTrue(delta != null)
+            emitted += delta.orEmpty()
+        }
+
+        assertEquals("foobar", emitted)
+    }
 }

@@ -32,20 +32,46 @@ object FimPromptBuilder {
      * @param suffix      光标后文本视图
      * @param prefixChars prefix 保留末尾长度(已含预算分配)
      * @param suffixChars suffix 保留开头长度(已含预算分配)
-     * @return 完整 FIM prompt;prefix 与 suffix(截断后)都为空白时返回 null
+     * @param metadata    文件元信息(第四阶段),插入到 `<|fim_prefix|>` 之后、prefix 之前。
+     *                    为 null/空白时不插入。
+     * @param allowMetadataOnly 当 prefix 与 suffix(截断后)都为空白时:
+     *                    - `true`:若 metadata 非空,仍生成只含 metadata 的最小 prompt(空文件手动触发)。
+     *                    - `false`(默认):保持历史行为,返回 null。
+     * @return 完整 FIM prompt;prefix 与 suffix(截断后)都为空白,且不允许 metadata-only 时返回 null
      */
-    fun build(prefix: CharSequence, suffix: CharSequence, prefixChars: Int, suffixChars: Int): String? {
+    fun build(
+        prefix: CharSequence,
+        suffix: CharSequence,
+        prefixChars: Int,
+        suffixChars: Int,
+        metadata: CharSequence? = null,
+        allowMetadataOnly: Boolean = false,
+        crossFileContext: CharSequence? = null
+    ): String? {
         require(prefixChars >= 0) { "prefixChars 不能为负: $prefixChars" }
         require(suffixChars >= 0) { "suffixChars 不能为负: $suffixChars" }
 
         val p = ContextTruncator.takePrefixTail(prefix, prefixChars)
         val s = ContextTruncator.takeSuffixHead(suffix, suffixChars)
 
-        if (isBlank(p) && isBlank(s)) return null
+        val meta = if (metadata != null && !isBlank(metadata)) metadata.toString() else null
+        val cross = if (crossFileContext != null && !isBlank(crossFileContext)) crossFileContext.toString() else null
 
-        // suffix 为空时,模型仍需 <|fim_suffix|> 占位,Qwen 官方样例允许空 suffix
-        return buildString(p.length + s.length + 40) {
+        if (isBlank(p) && isBlank(s)) {
+            // 两侧都空:只有显式允许 metadata-only 且 metadata 非空时才继续。
+            if (!allowMetadataOnly || meta == null) return null
+        }
+
+        return buildString(p.length + s.length + (meta?.length ?: 0) + (cross?.length ?: 0) + 64) {
             append("<|fim_prefix|>")
+            if (meta != null) {
+                append(meta)
+                append('\n')
+            }
+            if (cross != null) {
+                append(cross)
+                append('\n')
+            }
             append(p)
             append("<|fim_suffix|>")
             append(s)
@@ -61,6 +87,20 @@ object FimPromptBuilder {
         return ContextBudget.allocate(settings.prefixChars, settings.suffixChars, budget)
     }
 
+    /**
+     * 计算有效跨文件/prefix/suffix 上限(第四阶段)。
+     *
+     * 跨文件上下文优先从总预算扣除,余量分配给 prefix 和 suffix。
+     *
+     * @return (effCrossFile, effPrefix, effSuffix)
+     */
+    internal fun effectiveCapsWithCrossFile(settings: CompletionSettings): Triple<Int, Int, Int> {
+        val budget = ContextBudget.totalBudget(settings.contextChars, nPredictReserveChars(settings))
+        return ContextBudget.allocateWithCrossFile(
+            settings.crossFileMaxChars, settings.prefixChars, settings.suffixChars, budget
+        )
+    }
+
     private fun isBlank(cs: CharSequence): Boolean {
         for (i in 0 until cs.length) {
             val c = cs[i]
@@ -72,4 +112,24 @@ object FimPromptBuilder {
     /** nPredict 预留以字符计(4 字符/token 近似)。 */
     internal fun nPredictReserveChars(settings: CompletionSettings): Int =
         (settings.nPredict * 4).coerceAtLeast(0)
+
+    /**
+     * 构造文件元信息字符串(第四阶段)。
+     *
+     * 格式 `# {filename} ({languageId})`,示例:
+     *  - 两者都有:`# Main.kt (kotlin)`
+     *  - 仅文件名:`# Main.kt`
+     *  - 仅语言:`# language: kotlin`
+     *  - 都为空:null
+     */
+    fun buildMetadata(filename: String?, languageId: String?): String? {
+        val fname = filename?.trim()
+        val lang = languageId?.trim()
+        return when {
+            !fname.isNullOrBlank() && !lang.isNullOrBlank() -> "# $fname ($lang)"
+            !fname.isNullOrBlank() -> "# $fname"
+            !lang.isNullOrBlank() -> "# language: $lang"
+            else -> null
+        }
+    }
 }

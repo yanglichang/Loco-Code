@@ -29,11 +29,11 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
     /** 模型变体:base / instruct */
     var modelVariant: String = "base"
 
-    /** 生成温度,inline 补全建议 0 */
-    var temperature: Double = 0.0
+    /** 生成温度,inline 补全建议 0.1~0.2;过低易贪心截断,过高易跑题 */
+    var temperature: Double = 0.2
 
-    /** 最大生成 token 数 */
-    var nPredict: Int = 64
+    /** 最大生成 token 数;需覆盖一个完整方法体(约 30~80 tokens) */
+    var nPredict: Int = 128
 
     /** 自动触发防抖 ms */
     var debounceMs: Int = 300
@@ -58,6 +58,95 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
 
     /** 禁用的语言 ID 列表(逗号分隔,如 "markdown,text")。 */
     var disabledLanguages: String = ""
+
+    /**
+     * 补全模式(第四阶段):
+     *  - `SINGLE_LINE`:遇到单个 `\n` 即停止,只补当前行;
+     *  - `MULTI_LINE`:遇到 `\n\n`(双换行)停止,可补多行块。
+     * 默认 `MULTI_LINE` 与历史行为一致。
+     */
+    var completionMode: String = DEFAULT_COMPLETION_MODE
+
+    /**
+     * 补全结果最大行数(第四阶段)。
+     * 由 [CompletionSanitizer] 在清洗时按行截断,防止异常长响应。
+     * 默认 64 与历史行为一致。
+     */
+    var maxNewLines: Int = DEFAULT_MAX_NEW_LINES
+
+    /**
+     * 是否在 FIM prompt 中加入文件元信息(第四阶段)。
+     * 格式:`# {filename} ({languageId})`,插入到 prefix 之前。
+     * 帮助模型区分语言、文件名,对空文件手动触发时尤其有用。
+     */
+    var includeMetadata: Boolean = true
+
+    /**
+     * 是否启用 llama.cpp prompt 缓存(第四阶段)。
+     * 开启后在请求中发送 `cache_prompt: true`,server 会复用上一次
+     * prompt 前缀的 KV cache,只计算新增 token,显著降低连续相似
+     * 请求的首字延迟。
+     * 默认关闭:多文件共享同一 server 时缓存命中率低,需要用户
+     * 根据自己的使用场景决定是否开启。
+     */
+    var cachePrompt: Boolean = false
+
+    /**
+     * 是否启用流式补全(第四阶段)。
+     * 开启后用 llama.cpp `/completion` 的 SSE 流式响应,逐 token
+     * 推送到 inline completion 的 ghost text,降低首字等待时间。
+     * 平台 2023.3 的 [InlineCompletionSuggestion.withFlow] 原生支持
+     * Flow 多次 emit;关闭时走非流式路径,一次返回完整结果。
+     * 默认关闭:需要实际验证 IDE 对渐进 ghost text 的渲染效果。
+     */
+    var streaming: Boolean = false
+
+    /**
+     * 跨文件上下文模式(第四阶段):
+     *  - `NONE`:不收集跨文件上下文(默认);
+     *  - `IMPORTS`:仅收集当前文件的 import 语句文本;
+     *  - `SYMBOLS`:从光标位置的符号引用解析定义,提取签名文本。
+     * 收集到的上下文插入到 FIM prompt 的 metadata 之后、prefix 之前。
+     */
+    var crossFileContext: String = NONE_CROSS_FILE_MODE
+
+    /**
+     * 跨文件上下文最大字符数(第四阶段)。
+     * 收集到的跨文件片段总长度上限,从总上下文预算中优先扣除。
+     * 默认 2000;过大可能挤占当前文件 prefix/suffix 预算。
+     */
+    var crossFileMaxChars: Int = DEFAULT_CROSS_FILE_MAX_CHARS
+
+    /**
+     * 补全后端选择(第五阶段):
+     *  - `LLAMA_CPP`:走本地 llama.cpp server 的 /completion 端点;
+     *  - `DEEPSEEK_API`:走 DeepSeek 官方 FIM API(/beta/completions)。
+     * 默认 `LLAMA_CPP`,与历史行为一致。
+     */
+    var backend: String = DEFAULT_BACKEND
+
+    /**
+     * DeepSeek API base URL(第五阶段)。
+     * 默认 `https://api.deepseek.com`,可指向兼容端点。
+     * API key 不在此存储(走 PasswordSafe → 系统 keystore)。
+     */
+    var apiBaseUrl: String = DEFAULT_API_BASE_URL
+
+    /** DeepSeek API 模型名(第五阶段),默认 `deepseek-v4-flash`。 */
+    var apiModel: String = DEFAULT_API_MODEL
+
+    /**
+     * 启动大模型的脚本路径(可为空)。
+     * 状态栏点击"启动大模型"时执行此脚本。
+     * 支持 .bat/.cmd(Windows)、.sh(Unix)、.ps1(PowerShell)。
+     */
+    var startScriptPath: String = ""
+
+    /**
+     * 停止大模型的脚本路径(可为空)。
+     * 状态栏点击"停止大模型"时执行此脚本。
+     */
+    var stopScriptPath: String = ""
 
     override fun getState(): CompletionSettings = this
 
@@ -94,6 +183,41 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
             prefixChars = DEFAULT_PREFIX_CHARS
             suffixChars = DEFAULT_SUFFIX_CHARS
         }
+
+        // 第四阶段:补全模式与最大行数规范化。
+        if (completionMode != SINGLE_LINE_MODE && completionMode != MULTI_LINE_MODE) {
+            completionMode = DEFAULT_COMPLETION_MODE
+        }
+        if (maxNewLines < MIN_MAX_NEW_LINES) {
+            maxNewLines = MIN_MAX_NEW_LINES
+        } else if (maxNewLines > MAX_MAX_NEW_LINES) {
+            maxNewLines = MAX_MAX_NEW_LINES
+        }
+
+        // 第四阶段:跨文件上下文模式与字符数规范化。
+        if (crossFileContext != NONE_CROSS_FILE_MODE &&
+            crossFileContext != IMPORTS_CROSS_FILE_MODE &&
+            crossFileContext != SYMBOLS_CROSS_FILE_MODE) {
+            crossFileContext = NONE_CROSS_FILE_MODE
+        }
+        if (crossFileMaxChars < 0) {
+            crossFileMaxChars = 0
+        } else if (crossFileMaxChars > MAX_CROSS_FILE_MAX_CHARS) {
+            crossFileMaxChars = MAX_CROSS_FILE_MAX_CHARS
+        }
+
+        // 启停脚本路径:只 trim,不做存在性校验(校验在 Configurable 用文件选择器)。
+        startScriptPath = startScriptPath.trim()
+        stopScriptPath = stopScriptPath.trim()
+
+        // 第五阶段:后端选择与 API 配置规范化。
+        if (backend != LLAMA_CPP_BACKEND && backend != DEEPSEEK_API_BACKEND) {
+            backend = DEFAULT_BACKEND
+        }
+        apiBaseUrl = apiBaseUrl.trim()
+        if (apiBaseUrl.isEmpty()) apiBaseUrl = DEFAULT_API_BASE_URL
+        apiModel = apiModel.trim()
+        if (apiModel.isEmpty()) apiModel = DEFAULT_API_MODEL
     }
 
     private fun isValidHttpUrl(s: String): Boolean = try {
@@ -110,13 +234,35 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
 
         // 默认值,供 normalize 与 Configurable 回退共用。
         const val DEFAULT_SERVER_URL = "http://127.0.0.1:8080"
-        const val DEFAULT_TEMPERATURE = 0.0
-        const val DEFAULT_N_PREDICT = 64
+        const val DEFAULT_TEMPERATURE = 0.2
+        const val DEFAULT_N_PREDICT = 128
         const val DEFAULT_DEBOUNCE_MS = 300
         const val DEFAULT_PREFIX_CHARS = 6000
         const val DEFAULT_SUFFIX_CHARS = 2000
         const val DEFAULT_CONTEXT_CHARS = 28000
         const val DEFAULT_MAX_FILE_CHARS = 200_000
+
+        // 第四阶段:补全模式与最大行数。
+        const val SINGLE_LINE_MODE = "SINGLE_LINE"
+        const val MULTI_LINE_MODE = "MULTI_LINE"
+        const val DEFAULT_COMPLETION_MODE = MULTI_LINE_MODE
+        const val DEFAULT_MAX_NEW_LINES = 64
+        const val MIN_MAX_NEW_LINES = 1
+        const val MAX_MAX_NEW_LINES = 500
+
+        // 第四阶段:跨文件上下文。
+        const val NONE_CROSS_FILE_MODE = "NONE"
+        const val IMPORTS_CROSS_FILE_MODE = "IMPORTS"
+        const val SYMBOLS_CROSS_FILE_MODE = "SYMBOLS"
+        const val DEFAULT_CROSS_FILE_MAX_CHARS = 2000
+        const val MAX_CROSS_FILE_MAX_CHARS = 20_000
+
+        // 第五阶段:后端选择与 API 配置。
+        const val LLAMA_CPP_BACKEND = "LLAMA_CPP"
+        const val DEEPSEEK_API_BACKEND = "DEEPSEEK_API"
+        const val DEFAULT_BACKEND = LLAMA_CPP_BACKEND
+        const val DEFAULT_API_BASE_URL = "https://api.deepseek.com"
+        const val DEFAULT_API_MODEL = "deepseek-v4-flash"
 
         // 合法区间,供 Configurable 校验共用。
         const val MIN_TEMPERATURE = 0.0

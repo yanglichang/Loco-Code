@@ -3,7 +3,13 @@ package com.llmidea.completion.completion
 import com.google.gson.Gson
 import com.intellij.openapi.diagnostic.logger
 import com.llmidea.completion.config.CompletionSettings
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.Dispatchers
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -11,6 +17,7 @@ import java.net.http.HttpResponse
 import java.net.http.HttpTimeoutException
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
+import java.util.stream.Stream
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -57,10 +64,11 @@ class LlamaClient(
             prompt = fimPrompt,
             n_predict = params.nPredict,
             temperature = params.temperature,
-            samplers = listOf("top_k"),
-            top_k = 1,
+            samplers = listOf("top_k", "top_p", "temperature"),
+            top_k = 40,
             stream = false,
-            stop = listOf("\n\n")  // FIM 单行/单块补全,双换行停
+            stop = params.stopTokens,
+            cache_prompt = params.cachePrompt
         )
         val body = gson.toJson(req)
 
@@ -113,6 +121,125 @@ class LlamaClient(
         val content = parsed?.content
         return if (content.isNullOrBlank()) LlamaResponse.Empty else LlamaResponse.Ok(content)
     }
+
+    /**
+     * 流式调用 `/completion`(第四阶段):用 SSE 逐 token 返回 [StreamingEvent]。
+     *
+     * llama.cpp SSE 格式:`data: {"content":"...","stop":false}\n\n`。
+     * 收到 `stop=true` 后 emit [StreamingEvent.Done] 结束。
+     *
+     * 实现:
+     *  - 用 [HttpClient.sendAsync] + [HttpResponse.BodyHandlers.ofLines] 拿到
+     *    `HttpResponse<Stream<String>>`,头部由 [awaitCancellable] 可取消地等待;
+     *  - body 的 `Stream<String>` 逐行迭代,每行按 SSE 解析;
+     *  - 协程取消时通过 [invokeOnCancellation] 关闭 Stream 以解除阻塞读。
+     *
+     * 注意:JDK HTTP 客户端的 body Stream 在阻塞读 `hasNext()` 时不能直接被
+     * 协程取消唤醒,需要显式 `close()` 以取消内部 subscription。配合
+     * [ensureActive] 在行间做协作式取消检查。
+     */
+    fun completeStreaming(
+        fimPrompt: String,
+        params: CompletionCallParams
+    ): Flow<StreamingEvent> = flow {
+        val url = params.serverUrl.trimEnd('/') + "/completion"
+        val req = CompletionRequest(
+            prompt = fimPrompt,
+            n_predict = params.nPredict,
+            temperature = params.temperature,
+            samplers = listOf("top_k", "top_p", "temperature"),
+            top_k = 40,
+            stream = true,
+            stop = params.stopTokens,
+            cache_prompt = params.cachePrompt
+        )
+        val body = gson.toJson(req)
+
+        val httpReq = try {
+            HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(Duration.ofSeconds(30))
+                .header("Content-Type", "application/json")
+                .header("Accept", "text/event-stream")
+                .POST(HttpRequest.BodyPublishers.ofString(body))
+                .build()
+        } catch (e: Exception) {
+            log.warn("llama /completion (stream) build request failed: ${e.message}")
+            emit(StreamingEvent.ProtocolError("非法请求: ${e.message}"))
+            return@flow
+        }
+
+        val future: CompletableFuture<HttpResponse<Stream<String>>> = try {
+            httpClient.sendAsync(httpReq, HttpResponse.BodyHandlers.ofLines())
+        } catch (e: Exception) {
+            log.warn("llama /completion (stream) send failed: ${e.message}")
+            emit(StreamingEvent.ConnectError(e.message ?: "send failed"))
+            return@flow
+        }
+
+        val resp = try {
+            awaitCancellable(future)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            future.cancel(true)
+            throw e
+        } catch (e: HttpTimeoutException) {
+            emit(StreamingEvent.ConnectError("timeout: ${e.message}"))
+            return@flow
+        } catch (e: java.net.ConnectException) {
+            emit(StreamingEvent.ConnectError("connect: ${e.message}"))
+            return@flow
+        } catch (e: Exception) {
+            log.warn("llama /completion (stream) failed: ${e.message}")
+            emit(StreamingEvent.ConnectError(e.message ?: "request failed"))
+            return@flow
+        }
+
+        if (resp.statusCode() != 200) {
+            log.warn("llama /completion (stream) HTTP ${resp.statusCode()}")
+            emit(StreamingEvent.HttpError(resp.statusCode()))
+            return@flow
+        }
+
+        val lineStream: Stream<String> = resp.body()
+        try {
+            for (line in lineStream) {
+                // 行间做协作式取消检查(若上一行处理完后协程已被取消)
+                currentCoroutineContext().ensureActive()
+                // SSE 事件以 `data: ` 开头,空行/注释行跳过
+                if (!line.startsWith("data:")) continue
+                val json = line.removePrefix("data:").trim()
+                if (json.isEmpty()) continue
+                if (json == "[DONE]") {
+                    emit(StreamingEvent.Done)
+                    return@flow
+                }
+                val chunk = try {
+                    gson.fromJson(json, StreamingChunk::class.java)
+                } catch (_: Exception) {
+                    // 单行解析失败跳过,不中断整条流
+                    continue
+                }
+                val content = chunk?.content
+                if (!content.isNullOrEmpty()) {
+                    emit(StreamingEvent.Token(content))
+                }
+                if (chunk?.stop == true) {
+                    emit(StreamingEvent.Done)
+                    return@flow
+                }
+            }
+            // 流自然结束且没收到 stop=true:也认为完成
+            emit(StreamingEvent.Done)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: java.io.IOException) {
+            // 流读中途断开:可能是 server 关闭或网络异常
+            log.warn("llama /completion (stream) read failed: ${e.message}")
+            emit(StreamingEvent.ConnectError("stream read: ${e.message}"))
+        } finally {
+            lineStream.close()
+        }
+    }.flowOn(Dispatchers.IO)
 
     /**
      * 探活:GET /health。true 表示服务器可达且健康。
@@ -169,14 +296,22 @@ class LlamaClient(
         val temperature: Double,
         val samplers: List<String>,
         val top_k: Int,
+        val top_p: Double = 0.9,
         val stream: Boolean,
-        val stop: List<String>
+        val stop: List<String>,
+        val cache_prompt: Boolean = false
     )
 
     data class CompletionResponse(
         val content: String? = null,
         val tokens_predicted: Int = 0,
         val tokens_evaluated: Int = 0
+    )
+
+    /** llama.cpp 流式响应中的单个 SSE data 块。 */
+    data class StreamingChunk(
+        val content: String? = null,
+        val stop: Boolean? = null
     )
 
     // endregion
@@ -186,7 +321,21 @@ class LlamaClient(
 data class CompletionCallParams(
     val serverUrl: String,
     val nPredict: Int,
-    val temperature: Double
+    val temperature: Double,
+    /**
+     * 停止序列(第四阶段):
+     *  - `SINGLE_LINE` 模式传 `["\n"]`;
+     *  - `MULTI_LINE` 模式传 `["\n\n"]`。
+     * 默认 `["\n\n"]` 与历史行为一致,便于直接构造 params 的旧调用。
+     */
+    val stopTokens: List<String> = listOf("\n\n"),
+    /**
+     * 是否启用 llama.cpp prompt 缓存(第四阶段)。
+     * 开启后在请求中发送 `cache_prompt: true`,server 复用上一次
+     * prompt 前缀的 KV cache,只算新增 token,降低连续相似请求延迟。
+     * 默认 `false`:多文件共享 server 时命中率低。
+     */
+    val cachePrompt: Boolean = false
 )
 
 /**
@@ -203,4 +352,29 @@ sealed interface LlamaResponse {
     data class HttpError(val code: Int, val body: String) : LlamaResponse
     data class ProtocolError(val message: String) : LlamaResponse
     data class ConnectError(val message: String) : LlamaResponse
+}
+
+/**
+ * 流式补全事件(第四阶段)。由 [LlamaClient.completeStreaming] 发出,
+ * 逐 token 推送到 inline completion ghost text。
+ *
+ * 顺序约定:
+ *  - 正常流:`Token* → Done`;
+ *  - 空结果:直接 `Done`(无 Token);
+ *  - 错误:`HttpError` / `ConnectError` / `ProtocolError` 之一,之后不再 emit。
+ *
+ * 取消仍由底层向上抛 [kotlinx.coroutines.CancellationException],
+ * 不被包装成 [Error] 事件。
+ */
+sealed interface StreamingEvent {
+    /** 一个 token 增量。 */
+    data class Token(val content: String) : StreamingEvent
+    /** 流正常结束(server 发出 stop=true 或 SSE 结束)。 */
+    object Done : StreamingEvent
+    /** HTTP 非 200。 */
+    data class HttpError(val code: Int) : StreamingEvent
+    /** 协议错误:请求构造非法、SSE 数据损坏等。 */
+    data class ProtocolError(val message: String) : StreamingEvent
+    /** 连不上或读流中途断开。 */
+    data class ConnectError(val message: String) : StreamingEvent
 }

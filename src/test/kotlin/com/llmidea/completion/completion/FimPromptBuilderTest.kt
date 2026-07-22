@@ -2,6 +2,7 @@ package com.llmidea.completion.completion
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -73,5 +74,143 @@ class FimPromptBuilderTest {
         val prompt = FimPromptBuilder.build(prefix, "", 2, 100)!!
         // 末尾 2 个 char 单元正好是 emoji 的高低代理项,应完整保留。
         assertTrue(prompt.contains("<|fim_prefix|>$emoji<|fim_suffix|>"))
+    }
+
+    // ===== 第四阶段:文件元信息与空文件补全 =====
+
+    @Test
+    fun `buildMetadata both filename and language`() {
+        assertEquals("# Main.kt (kotlin)", FimPromptBuilder.buildMetadata("Main.kt", "kotlin"))
+    }
+
+    @Test
+    fun `buildMetadata filename only`() {
+        assertEquals("# Main.kt", FimPromptBuilder.buildMetadata("Main.kt", null))
+        assertEquals("# Main.kt", FimPromptBuilder.buildMetadata("Main.kt", ""))
+    }
+
+    @Test
+    fun `buildMetadata language only`() {
+        assertEquals("# language: kotlin", FimPromptBuilder.buildMetadata(null, "kotlin"))
+        assertEquals("# language: kotlin", FimPromptBuilder.buildMetadata("", "kotlin"))
+    }
+
+    @Test
+    fun `buildMetadata both blank returns null`() {
+        assertNull(FimPromptBuilder.buildMetadata(null, null))
+        assertNull(FimPromptBuilder.buildMetadata("", ""))
+        assertNull(FimPromptBuilder.buildMetadata("   ", "   "))
+    }
+
+    @Test
+    fun `metadata inserted before prefix`() {
+        val prompt = FimPromptBuilder.build(
+            "val x = 1", "", 100, 100,
+            metadata = "# Main.kt (kotlin)"
+        )!!
+        assertTrue(prompt.contains("<|fim_prefix|># Main.kt (kotlin)\nval x = 1<|fim_suffix|>"))
+    }
+
+    @Test
+    fun `metadata with empty suffix still wraps with fim_suffix marker`() {
+        val prompt = FimPromptBuilder.build(
+            "val x = 1", "", 100, 100,
+            metadata = "# Main.kt (kotlin)"
+        )!!
+        assertTrue(prompt.contains("<|fim_suffix|><|fim_middle|>"))
+    }
+
+    @Test
+    fun `blank metadata treated as no metadata`() {
+        val promptNoMeta = FimPromptBuilder.build("val x", "", 100, 100, metadata = "   ")!!
+        val promptNone = FimPromptBuilder.build("val x", "", 100, 100)!!
+        assertEquals(promptNone, promptNoMeta)
+    }
+
+    @Test
+    fun `empty prefix and suffix with metadata only and allowMetadataOnly returns prompt`() {
+        val prompt = FimPromptBuilder.build(
+            "", "", 100, 100,
+            metadata = "# Main.kt (kotlin)",
+            allowMetadataOnly = true
+        )
+        assertNotNull(prompt)
+        assertEquals("<|fim_prefix|># Main.kt (kotlin)\n<|fim_suffix|><|fim_middle|>", prompt)
+    }
+
+    @Test
+    fun `empty prefix and suffix with metadata only but not allowed returns null`() {
+        assertNull(FimPromptBuilder.build(
+            "", "", 100, 100,
+            metadata = "# Main.kt (kotlin)",
+            allowMetadataOnly = false
+        ))
+    }
+
+    @Test
+    fun `empty prefix suffix no metadata and allowMetadataOnly still returns null`() {
+        assertNull(FimPromptBuilder.build(
+            "", "", 100, 100,
+            metadata = null,
+            allowMetadataOnly = true
+        ))
+    }
+
+    @Test
+    fun `metadata defaults preserve old behavior when not passed`() {
+        // 不传 metadata/allowMetadataOnly 时与历史行为一致
+        val p1 = FimPromptBuilder.build("abc", "xyz", 100, 100)!!
+        assertEquals("<|fim_prefix|>abc<|fim_suffix|>xyz<|fim_middle|>", p1)
+        assertNull(FimPromptBuilder.build("", "", 100, 100))
+    }
+
+    // ===== 第四阶段:跨文件上下文 =====
+
+    @Test
+    fun `crossFileContext inserted after metadata before prefix`() {
+        val prompt = FimPromptBuilder.build(
+            "val x = 1", "", 100, 100,
+            metadata = "# Main.kt (kotlin)",
+            crossFileContext = "// related symbols:\nclass Foo"
+        )!!
+        // 顺序:metadata → crossFile → prefix
+        assertTrue(prompt.contains("<|fim_prefix|># Main.kt (kotlin)\n// related symbols:\nclass Foo\nval x = 1<|fim_suffix|>"))
+    }
+
+    @Test
+    fun `crossFileContext without metadata inserted before prefix`() {
+        val prompt = FimPromptBuilder.build(
+            "val x = 1", "", 100, 100,
+            crossFileContext = "// imports:\nimport os"
+        )!!
+        assertTrue(prompt.contains("<|fim_prefix|>// imports:\nimport os\nval x = 1<|fim_suffix|>"))
+    }
+
+    @Test
+    fun `blank crossFileContext treated as no cross file`() {
+        val p1 = FimPromptBuilder.build("val x", "", 100, 100, crossFileContext = "   ")!!
+        val p2 = FimPromptBuilder.build("val x", "", 100, 100)!!
+        assertEquals(p2, p1)
+    }
+
+    @Test
+    fun `crossFileContext and metadata and empty file allowMetadataOnly`() {
+        val prompt = FimPromptBuilder.build(
+            "", "", 100, 100,
+            metadata = "# Main.kt (kotlin)",
+            allowMetadataOnly = true,
+            crossFileContext = "// imports:\nimport os"
+        )!!
+        assertTrue(prompt.contains("<|fim_prefix|># Main.kt (kotlin)\n// imports:\nimport os\n<|fim_suffix|>"))
+    }
+
+    @Test
+    fun `crossFileContext only without metadata or prefix on empty file returns null`() {
+        // 没有 metadata,allowMetadataOnly 也没用
+        assertNull(FimPromptBuilder.build(
+            "", "", 100, 100,
+            crossFileContext = "// imports",
+            allowMetadataOnly = true
+        ))
     }
 }

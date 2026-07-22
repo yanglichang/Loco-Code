@@ -25,7 +25,17 @@ object CompletionSettingsValidator {
         suffixChars: String,
         contextChars: String,
         maxFileChars: String,
-        disabledLanguages: String
+        disabledLanguages: String,
+        completionMode: String,
+        maxNewLines: String,
+        crossFileContext: String,
+        crossFileMaxChars: String,
+        startScriptPath: String,
+        stopScriptPath: String,
+        backend: String,
+        apiKey: String,
+        apiBaseUrl: String,
+        apiModel: String
     ): ValidatedSettings {
         val url = serverUrl.trim()
         if (url.isEmpty()) {
@@ -100,6 +110,80 @@ object CompletionSettingsValidator {
             throw ConfigurationException("禁用语言列表只能含字母、数字、逗号和空格")
         }
 
+        // 第四阶段:补全模式必须是合法枚举值。
+        val mode = completionMode.trim()
+        if (mode != CompletionSettings.SINGLE_LINE_MODE && mode != CompletionSettings.MULTI_LINE_MODE) {
+            throw ConfigurationException(
+                "Completion mode 必须是 ${CompletionSettings.SINGLE_LINE_MODE} 或 ${CompletionSettings.MULTI_LINE_MODE}"
+            )
+        }
+
+        // 第四阶段:最大行数。
+        val mnl = maxNewLines.trim().toIntOrNull()
+            ?: throw ConfigurationException("Max new lines 必须是整数")
+        if (mnl < CompletionSettings.MIN_MAX_NEW_LINES || mnl > CompletionSettings.MAX_MAX_NEW_LINES) {
+            throw ConfigurationException(
+                "Max new lines 必须在 ${CompletionSettings.MIN_MAX_NEW_LINES}~${CompletionSettings.MAX_MAX_NEW_LINES} 之间"
+            )
+        }
+
+        // 第四阶段:跨文件上下文模式。
+        val cfm = crossFileContext.trim()
+        if (cfm != CompletionSettings.NONE_CROSS_FILE_MODE &&
+            cfm != CompletionSettings.IMPORTS_CROSS_FILE_MODE &&
+            cfm != CompletionSettings.SYMBOLS_CROSS_FILE_MODE) {
+            throw ConfigurationException(
+                "Cross-file context 必须是 ${CompletionSettings.NONE_CROSS_FILE_MODE}、" +
+                    "${CompletionSettings.IMPORTS_CROSS_FILE_MODE} 或 ${CompletionSettings.SYMBOLS_CROSS_FILE_MODE}"
+            )
+        }
+
+        // 第四阶段:跨文件上下文字符数。
+        val cfmc = crossFileMaxChars.trim().toIntOrNull()
+            ?: throw ConfigurationException("Cross-file max chars 必须是整数")
+        if (cfmc < 0 || cfmc > CompletionSettings.MAX_CROSS_FILE_MAX_CHARS) {
+            throw ConfigurationException(
+                "Cross-file max chars 必须在 0~${CompletionSettings.MAX_CROSS_FILE_MAX_CHARS} 之间"
+            )
+        }
+
+        // 启停脚本路径:只 trim,空值合法(未配置);不做存在性校验
+        val startPath = startScriptPath.trim()
+        val stopPath = stopScriptPath.trim()
+
+        // 第五阶段:后端选择校验。
+        val backendVal = backend.trim()
+        if (backendVal != CompletionSettings.LLAMA_CPP_BACKEND &&
+            backendVal != CompletionSettings.DEEPSEEK_API_BACKEND
+        ) {
+            throw ConfigurationException(
+                "Backend 必须是 ${CompletionSettings.LLAMA_CPP_BACKEND} 或 ${CompletionSettings.DEEPSEEK_API_BACKEND}"
+            )
+        }
+
+        // 第五阶段:DEEPSEEK_API 后端的 API 配置校验。
+        val apiKeyVal = apiKey.trim()
+        val apiBaseUrlVal = apiBaseUrl.trim()
+        val apiModelVal = apiModel.trim()
+        if (backendVal == CompletionSettings.DEEPSEEK_API_BACKEND) {
+            if (apiKeyVal.isEmpty()) {
+                throw ConfigurationException("DeepSeek API 模式下 API Key 不能为空")
+            }
+            try {
+                val uri = URI(apiBaseUrlVal)
+                if (!uri.isAbsolute || (uri.scheme != "http" && uri.scheme != "https") || uri.host.isNullOrBlank()) {
+                    throw ConfigurationException("API Base URL 必须是合法的 http(s) 绝对地址")
+                }
+            } catch (e: ConfigurationException) {
+                throw e
+            } catch (_: Exception) {
+                throw ConfigurationException("API Base URL 格式非法,必须是 http(s)://host[:port]")
+            }
+            if (apiModelVal.isEmpty()) {
+                throw ConfigurationException("API 模型名不能为空")
+            }
+        }
+
         return ValidatedSettings(
             serverUrl = url,
             temperature = temp,
@@ -109,7 +193,17 @@ object CompletionSettingsValidator {
             suffixChars = suf,
             contextChars = ctx,
             maxFileChars = mfc,
-            disabledLanguages = langs
+            disabledLanguages = langs,
+            completionMode = mode,
+            maxNewLines = mnl,
+            crossFileContext = cfm,
+            crossFileMaxChars = cfmc,
+            startScriptPath = startPath,
+            stopScriptPath = stopPath,
+            backend = backendVal,
+            apiKey = apiKeyVal,
+            apiBaseUrl = apiBaseUrlVal,
+            apiModel = apiModelVal
         )
     }
 }
@@ -126,5 +220,15 @@ data class ValidatedSettings(
     val suffixChars: Int,
     val contextChars: Int,
     val maxFileChars: Int,
-    val disabledLanguages: String
+    val disabledLanguages: String,
+    val completionMode: String,
+    val maxNewLines: Int,
+    val crossFileContext: String,
+    val crossFileMaxChars: Int,
+    val startScriptPath: String,
+    val stopScriptPath: String,
+    val backend: String,
+    val apiKey: String,
+    val apiBaseUrl: String,
+    val apiModel: String
 )

@@ -4,16 +4,20 @@ import com.intellij.openapi.options.Configurable
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.ui.ComboBox
+import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
+import com.intellij.openapi.fileChooser.FileChooserDialog
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBTextField
 import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.FormBuilder
 import com.llmidea.completion.conn.LlamaConnectionService
 import kotlinx.coroutines.runBlocking
-import java.awt.Dimension
+import java.awt.FlowLayout
 import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JPanel
+import javax.swing.JPasswordField
 
 /**
  * Settings → Tools → LLM Idea Completion 配置页。
@@ -38,10 +42,24 @@ class CompletionConfigurable : Configurable {
     private lateinit var contextCharsField: JBTextField
     private lateinit var maxFileCharsField: JBTextField
     private lateinit var disabledLanguagesField: JBTextField
+    private lateinit var completionModeCombo: ComboBox<String>
+    private lateinit var maxNewLinesField: JBTextField
+    private lateinit var includeMetadataCheck: JBCheckBox
+    private lateinit var cachePromptCheck: JBCheckBox
+    private lateinit var streamingCheck: JBCheckBox
+    private lateinit var crossFileContextCombo: ComboBox<String>
+    private lateinit var crossFileMaxCharsField: JBTextField
+    private lateinit var startScriptField: JBTextField
+    private lateinit var stopScriptField: JBTextField
     private lateinit var testConnectionButton: JButton
     private lateinit var testStatusLabel: JBLabel
+    // 第五阶段:DeepSeek API 后端配置。
+    private lateinit var backendCombo: ComboBox<String>
+    private lateinit var apiKeyField: JPasswordField
+    private lateinit var apiBaseUrlField: JBTextField
+    private lateinit var apiModelField: JBTextField
 
-    override fun getDisplayName(): String = "LLM Idea Completion"
+    override fun getDisplayName(): String = "LLM 补全"
 
     override fun createComponent(): JComponent {
         serverUrlField = JBTextField(settings.serverUrl, 30)
@@ -57,37 +75,113 @@ class CompletionConfigurable : Configurable {
         contextCharsField = JBTextField(settings.contextChars.toString(), 8)
         maxFileCharsField = JBTextField(settings.maxFileChars.toString(), 10)
         disabledLanguagesField = JBTextField(settings.disabledLanguages, 20)
+        completionModeCombo = ComboBox(arrayOf(
+            CompletionSettings.SINGLE_LINE_MODE,
+            CompletionSettings.MULTI_LINE_MODE
+        )).apply {
+            selectedItem = settings.completionMode
+        }
+        maxNewLinesField = JBTextField(settings.maxNewLines.toString(), 6)
+        includeMetadataCheck = JBCheckBox("在 prompt 中加入文件元信息(文件名/语言)", settings.includeMetadata)
+        cachePromptCheck = JBCheckBox(
+            "启用 llama.cpp prompt 缓存(连续相似请求更快;多文件场景命中率低)",
+            settings.cachePrompt
+        )
+        streamingCheck = JBCheckBox(
+            "流式补全(逐 token 渐进展示,降低首字延迟;需重启触发生效)",
+            settings.streaming
+        )
+        crossFileContextCombo = ComboBox(arrayOf(
+            CompletionSettings.NONE_CROSS_FILE_MODE,
+            CompletionSettings.IMPORTS_CROSS_FILE_MODE,
+            CompletionSettings.SYMBOLS_CROSS_FILE_MODE
+        )).apply {
+            selectedItem = settings.crossFileContext
+        }
+        crossFileMaxCharsField = JBTextField(settings.crossFileMaxChars.toString(), 6)
+
+        // 启停脚本:文件选择按钮
+        startScriptField = JBTextField(settings.startScriptPath, 36)
+        stopScriptField = JBTextField(settings.stopScriptPath, 36)
+        val startBrowseButton = JButton("浏览…").apply {
+            addActionListener { chooseScriptFile("选择启动脚本", startScriptField) }
+        }
+        val stopBrowseButton = JButton("浏览…").apply {
+            addActionListener { chooseScriptFile("选择停止脚本", stopScriptField) }
+        }
+        val startPanel = JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
+            add(startScriptField)
+            add(startBrowseButton)
+        }
+        val stopPanel = JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
+            add(stopScriptField)
+            add(stopBrowseButton)
+        }
 
         testStatusLabel = JBLabel(" ")
         testConnectionButton = JButton("测试连接").apply {
             addActionListener { runTestConnection() }
         }
 
+        // 第五阶段:DeepSeek API 后端配置。
+        backendCombo = ComboBox(arrayOf(
+            CompletionSettings.LLAMA_CPP_BACKEND,
+            CompletionSettings.DEEPSEEK_API_BACKEND
+        )).apply {
+            selectedItem = settings.backend
+        }
+        apiKeyField = JPasswordField(ApiKeyStore.instance.load() ?: "")
+        apiBaseUrlField = JBTextField(settings.apiBaseUrl)
+        apiModelField = JBTextField(settings.apiModel)
+
         val panel: JPanel = FormBuilder.createFormBuilder()
             .addComponent(enabledCheck)
+            .addComponent(JBLabel("补全后端"))
+            .addLabeledComponent("后端", backendCombo)
+            // fill=true 让字段水平填满,不限于列数宽度,长 URL/key 可完整显示
+            .addLabeledComponent("API Key", apiKeyField, true)
+            .addLabeledComponent("API Base URL", apiBaseUrlField, true)
+            .addLabeledComponent("API 模型", apiModelField, true)
             .addComponent(JBLabel("连接 llama.cpp server"))
-            .addLabeledComponent("Server URL", serverUrlField)
-            .addLabeledComponent("Model alias", modelAliasField)
-            .addLabeledComponent("Model variant", modelVariantCombo)
+            .addLabeledComponent("服务器地址", serverUrlField, true)
+            .addLabeledComponent("模型别名", modelAliasField, true)
+            .addLabeledComponent("模型变体", modelVariantCombo)
             .addLabeledComponent("", testConnectionButton)
             .addComponent(testStatusLabel)
-            .addComponent(JBLabel("生成参数(temperature/n_predict)"))
-            .addLabeledComponent("Temperature", temperatureField)
-            .addLabeledComponent("n_predict", nPredictField)
+            .addComponent(JBLabel("大模型启停脚本(可从状态栏一键启停)"))
+            .addLabeledComponent("启动脚本", startPanel, true)
+            .addLabeledComponent("停止脚本", stopPanel, true)
+            .addComponent(JBLabel("生成参数(temperature / n_predict)"))
+            .addLabeledComponent("温度", temperatureField, true)
+            .addLabeledComponent("最大 token 数", nPredictField, true)
             .addComponent(JBLabel("触发行为"))
-            .addLabeledComponent("Debounce (ms)", debounceField)
+            .addLabeledComponent("防抖(毫秒)", debounceField, true)
             .addComponent(autoTriggerCheck)
-            .addComponent(JBLabel("Context 预算(按字符计,非 token)"))
-            .addLabeledComponent("Prefix chars", prefixField)
-            .addLabeledComponent("Suffix chars", suffixField)
-            .addLabeledComponent("Context chars (n_ctx)", contextCharsField)
+            .addComponent(JBLabel("上下文预算(按字符计,非 token)"))
+            .addLabeledComponent("前缀字符数", prefixField, true)
+            .addLabeledComponent("后缀字符数", suffixField, true)
+            .addLabeledComponent("上下文窗口(n_ctx)", contextCharsField, true)
             .addComponent(JBLabel("范围"))
-            .addLabeledComponent("Max file chars", maxFileCharsField)
-            .addLabeledComponent("Disabled languages", disabledLanguagesField)
+            .addLabeledComponent("最大文件字符数", maxFileCharsField, true)
+            .addLabeledComponent("禁用语言", disabledLanguagesField, true)
+            .addComponent(JBLabel("补全模式"))
+            .addLabeledComponent("补全模式", completionModeCombo)
+            .addLabeledComponent("最大行数", maxNewLinesField, true)
+            .addComponent(includeMetadataCheck)
+            .addComponent(cachePromptCheck)
+            .addComponent(streamingCheck)
+            .addComponent(JBLabel("跨文件上下文(非本地 Server 会发送相关代码到服务端)"))
+            .addLabeledComponent("跨文件模式", crossFileContextCombo)
+            .addLabeledComponent("跨文件最大字符数", crossFileMaxCharsField, true)
             .panel
 
-        panel.preferredSize = Dimension(560, 560)
-        return panel
+        // 用 JScrollPane 包裹,让 Settings 对话框自动提供垂直滚动条。
+        // 不写死高度,面板按内容自然展开。
+        val scroll = JBScrollPane(panel)
+        scroll.border = null
+        scroll.verticalScrollBarPolicy = javax.swing.ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED
+        scroll.horizontalScrollBarPolicy = javax.swing.ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+        return scroll
     }
 
     /**
@@ -105,7 +199,17 @@ class CompletionConfigurable : Configurable {
                 suffixChars = suffixField.text,
                 contextChars = contextCharsField.text,
                 maxFileChars = maxFileCharsField.text,
-                disabledLanguages = disabledLanguagesField.text
+                disabledLanguages = disabledLanguagesField.text,
+                completionMode = completionModeCombo.selectedItem as String,
+                maxNewLines = maxNewLinesField.text,
+                crossFileContext = crossFileContextCombo.selectedItem as String,
+                crossFileMaxChars = crossFileMaxCharsField.text,
+                startScriptPath = startScriptField.text,
+                stopScriptPath = stopScriptField.text,
+                backend = backendCombo.selectedItem as String,
+                apiKey = String(apiKeyField.password),
+                apiBaseUrl = apiBaseUrlField.text,
+                apiModel = apiModelField.text
             )
         } catch (e: com.intellij.openapi.options.ConfigurationException) {
             testStatusLabel.text = "配置非法:${e.message}"
@@ -140,6 +244,22 @@ class CompletionConfigurable : Configurable {
         }.queue()
     }
 
+    /**
+     * 文件选择:把选中的脚本文件路径填入指定文本框。
+     */
+    private fun chooseScriptFile(title: String, field: JBTextField) {
+        val descriptor = FileChooserDescriptorFactory.createSingleFileDescriptor()
+            .withTitle(title)
+            .withDescription("支持 .bat / .sh / .ps1")
+        val result = com.intellij.openapi.fileChooser.FileChooser.chooseFile(descriptor, null, null)
+        if (result != null) {
+            val path = result.path
+            if (path != null) {
+                field.text = path
+            }
+        }
+    }
+
     override fun isModified(): Boolean {
         return serverUrlField.text != settings.serverUrl ||
                 modelAliasField.text != settings.modelAlias ||
@@ -153,7 +273,20 @@ class CompletionConfigurable : Configurable {
                 suffixField.text.toIntOrNull() != settings.suffixChars ||
                 contextCharsField.text.toIntOrNull() != settings.contextChars ||
                 maxFileCharsField.text.toIntOrNull() != settings.maxFileChars ||
-                disabledLanguagesField.text.trim() != settings.disabledLanguages
+                disabledLanguagesField.text.trim() != settings.disabledLanguages ||
+                completionModeCombo.selectedItem != settings.completionMode ||
+                maxNewLinesField.text.toIntOrNull() != settings.maxNewLines ||
+                includeMetadataCheck.isSelected != settings.includeMetadata ||
+                cachePromptCheck.isSelected != settings.cachePrompt ||
+                streamingCheck.isSelected != settings.streaming ||
+                crossFileContextCombo.selectedItem != settings.crossFileContext ||
+                crossFileMaxCharsField.text.toIntOrNull() != settings.crossFileMaxChars ||
+                startScriptField.text.trim() != settings.startScriptPath ||
+                stopScriptField.text.trim() != settings.stopScriptPath ||
+                backendCombo.selectedItem != settings.backend ||
+                String(apiKeyField.password) != (ApiKeyStore.instance.load() ?: "") ||
+                apiBaseUrlField.text.trim() != settings.apiBaseUrl ||
+                apiModelField.text.trim() != settings.apiModel
     }
 
     override fun apply() {
@@ -167,7 +300,17 @@ class CompletionConfigurable : Configurable {
             suffixChars = suffixField.text,
             contextChars = contextCharsField.text,
             maxFileChars = maxFileCharsField.text,
-            disabledLanguages = disabledLanguagesField.text
+            disabledLanguages = disabledLanguagesField.text,
+            completionMode = completionModeCombo.selectedItem as String,
+            maxNewLines = maxNewLinesField.text,
+            crossFileContext = crossFileContextCombo.selectedItem as String,
+            crossFileMaxChars = crossFileMaxCharsField.text,
+            startScriptPath = startScriptField.text,
+            stopScriptPath = stopScriptField.text,
+            backend = backendCombo.selectedItem as String,
+            apiKey = String(apiKeyField.password),
+            apiBaseUrl = apiBaseUrlField.text,
+            apiModel = apiModelField.text
         )
 
         // modelAlias / modelVariant 仅用于显示,trim 后直接写回。
@@ -183,9 +326,24 @@ class CompletionConfigurable : Configurable {
         settings.contextChars = validated.contextChars
         settings.maxFileChars = validated.maxFileChars
         settings.disabledLanguages = validated.disabledLanguages
+        settings.completionMode = validated.completionMode
+        settings.maxNewLines = validated.maxNewLines
+        settings.startScriptPath = validated.startScriptPath
+        settings.stopScriptPath = validated.stopScriptPath
 
         settings.autoTrigger = autoTriggerCheck.isSelected
         settings.enabled = enabledCheck.isSelected
+        settings.includeMetadata = includeMetadataCheck.isSelected
+        settings.cachePrompt = cachePromptCheck.isSelected
+        settings.streaming = streamingCheck.isSelected
+        settings.crossFileContext = validated.crossFileContext
+        settings.crossFileMaxChars = validated.crossFileMaxChars
+
+        // 第五阶段:后端配置。API key 走 PasswordSafe(不进 XML)。
+        settings.backend = validated.backend
+        settings.apiBaseUrl = validated.apiBaseUrl
+        settings.apiModel = validated.apiModel
+        ApiKeyStore.instance.save(validated.apiKey)
 
         // 配置变更(Server URL 等)后,旧连接状态与熔断可能已失效:重置并在后台重试探活。
         val service = LlamaConnectionService.instance
@@ -211,5 +369,18 @@ class CompletionConfigurable : Configurable {
         contextCharsField.text = settings.contextChars.toString()
         maxFileCharsField.text = settings.maxFileChars.toString()
         disabledLanguagesField.text = settings.disabledLanguages
+        completionModeCombo.selectedItem = settings.completionMode
+        maxNewLinesField.text = settings.maxNewLines.toString()
+        includeMetadataCheck.isSelected = settings.includeMetadata
+        cachePromptCheck.isSelected = settings.cachePrompt
+        streamingCheck.isSelected = settings.streaming
+        crossFileContextCombo.selectedItem = settings.crossFileContext
+        crossFileMaxCharsField.text = settings.crossFileMaxChars.toString()
+        startScriptField.text = settings.startScriptPath
+        stopScriptField.text = settings.stopScriptPath
+        backendCombo.selectedItem = settings.backend
+        apiKeyField.text = ApiKeyStore.instance.load() ?: ""
+        apiBaseUrlField.text = settings.apiBaseUrl
+        apiModelField.text = settings.apiModel
     }
 }
