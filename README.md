@@ -1,155 +1,214 @@
 # LLM Idea Completion
 
-本地 llama.cpp server 驱动的 JetBrains IDE inline 代码补全插件。
-在编辑器光标处给出灰色 ghost text,基于本地运行的 Qwen2.5-Coder-7B + 0.5B 投机解码,无需联网、无需 API key。
+基于 llama.cpp 本地推理或 DeepSeek API 的 JetBrains IDE 内联代码补全插件。
+在编辑器光标处给出灰色 ghost text，支持多种后端、流式输出、跨文件上下文和连接状态反馈。
 
 ## 架构
 
 ```
 JetBrains IDE (ghost text)
-        │  InlineCompletionProvider
+        │  InlineCompletionProvider (DebouncedInlineCompletionProvider)
         ▼
-LlamaCompletionProvider  ── 防抖 + 取消(DebouncedInlineCompletionProvider)
+LlamaCompletionProvider  ── 防抖 + 取消 + 文档版本校验
         │
         ▼
-FimPromptBuilder  ── 拼 Qwen FIM prompt:<|fim_prefix|>…<|fim_suffix|>…<|fim_middle|>
+LlamaConnectionService  ── 状态机 / 熔断 / 按 backend 路由
+        │
+        ├── LLAMA_CPP:
+        │   FimPromptBuilder  ── Qwen FIM prompt 拼装
+        │   ContextTruncator  ── 行边界 + code point 完整截断
+        │   ContextBudget     ── prefix/suffix/crossFile/nPredict 预算分配
+        │   CrossFileContextGatherer  ── IMPORTS / SYMBOLS 模式
+        │   LlamaClient       ── POST /completion (可取消, 可选 SSE 流式)
+        │
+        └── DEEPSEEK_API:
+            OpenAiFimClient   ── POST /beta/completions (Authorization: Bearer)
         │
         ▼
-LlamaClient  ── HTTP POST /completion
+CompletionSanitizer  ── 去特殊 token / 控制字符 / 围栏 / suffix 去重 / 行数上限
         │
         ▼
-本地 llama.cpp server (127.0.0.1:8080)
-   主:Qwen2.5-Coder-7B Base Q4_K_M
-   草稿:qwen2.5-coder-0.5b Q8_0 (投机解码)
+InlineCompletionSuggestion.withFlow  ── ghost text 渐进或一次性展示
 ```
+
+## 后端支持
+
+| 后端 | 模式 | 请求端点 | 探活端点 |
+|------|------|---------|---------|
+| **LLAMA_CPP** (本地) | Qwen FIM prompt (`<\|fim_prefix\|>…<\|fim_suffix\|>…<\|fim_middle\|>`) | `POST /completion` | `GET /health` |
+| **DEEPSEEK_API** (云端) | prefix/suffix 直发 | `POST /beta/completions` | `GET /models` |
 
 ## 模型选型
 
+### 本地 (llama.cpp)
+
 | 模型 | 用途 | 备注 |
-|---|---|---|
-| **Qwen2.5-Coder-7B Base** (Q4_K_M, ~4.4GB) | 默认 | 原生 FIM 训练,inline 补全主场,输出干净停在光标处 |
-| Qwen2.5-Coder-7B-Instruct | 备选 | FIM token 可用但 SFT 倾向多写注释/解释 |
+|------|------|------|
+| **Qwen2.5-Coder-7B Base** (Q4_K_M, ~4.4GB) | 默认 | 原生 FIM 训练，inline 补全主场，输出干净 |
+| Qwen2.5-Coder-7B-Instruct | 备选 | FIM token 可用但 SFT 倾向多写注释 |
 
-实测 Base 在 `def fibonacci` 补全任务上 27 token 自然 EOS 停止,精准输出 `fibonacci(n-1) + fibonacci(n-2)`,无越界、无解释。
+### 云端 (DeepSeek API)
 
-投机解码配置(0.5B 草稿 + 7B 主):**88% 接受率,~103 tok/s**。
+| 模型 | 价格 (输入/输出, 每百万 token) | 特点 |
+|------|-------------------------------|------|
+| `deepseek-v4-flash` | $0.14 / $0.28 | 便宜，补全够用 |
+| `deepseek-v4-pro` | $0.435 / $0.87 | 3 倍价，推理更强 |
 
 ## 环境要求
 
-- JDK 17+(用 Gradle 构建,IntelliJ Platform Gradle Plugin 2.x 要求)
-- Gradle 8.7+(项目自带 wrapper)
-- IntelliJ Platform 2023.3+(InlineCompletionProvider API 自 2023.2 稳定,2023.3 更完整)
-- 本地 llama.cpp server(已配置好)
+- JDK 17+
+- Gradle 8.10.2 (仓库自带 wrapper)
+- IntelliJ Platform 2023.3+ (sinceBuild=233)
+- 本地 llama.cpp server 或 DeepSeek API Key
 
 ## 构建
 
 ```bash
-# 项目根目录
-./gradlew build         # 编译 + 打包
-./gradlew runIde        # 启动沙盒 IDE 实例验证(不影响日常 IDE 配置)
-```
-
-构建产物:`build/distributions/idea-completion-plugin-0.1.0.zip`(可装到任意 JetBrains IDE)。
-
-## 启动本地 server
-
-```bash
-# D:\llm\start-server-fast.bat 已配置为 Base + 0.5B 投机解码
-# 双击运行,或命令行:
-cd D:\llm\llama-b9049-bin-win-cuda-12.4-x64
-./llama-server.exe \
-  -m D:/llm/models/Qwen2.5-Coder-7B.Q4_K_M.gguf \
-  -md D:/llm/models/qwen2.5-coder-0.5b-q8_0.gguf \
-  -ngl 99 -ngld 99 -c 8192 -np 1 -fa on \
-  --spec-draft-n-max 32 --spec-draft-p-min 0.75 \
-  --alias qwen-7b-coder --port 8080 --host 127.0.0.1
-```
-
-验证 server 在线:
-```bash
-curl http://127.0.0.1:8080/health   # {"status":"ok"}
+.\gradlew.bat build         # 编译 + 测试
+.\gradlew.bat runIde        # 启动沙盒 IDE 实例
+.\gradlew.bat buildPlugin   # 打包 ZIP 到 build/distributions/
 ```
 
 ## 使用
 
-1. 启动本地 llama-server(见上)
-2. 装插件(`runIde` 沙盒 / 打包 zip 装到日常 IDE)
-3. 打开任意代码文件,正常打字
-4. 停顿 300ms 后光标处自动出现灰色 ghost text
-5. **Tab** 接受 / **Esc** 取消 / **Alt+\\** 手动触发
+1. 配置后端：Settings → Tools → LLM Idea Completion
+2. 选择 **LLAMA_CPP**（本地）或 **DEEPSEEK_API**（云端）
+3. 填写对应连接参数，点击「测试连接」
+4. 打开代码文件，正常打字自动触发补全
+
+| 快捷键 | 功能 |
+|--------|------|
+| `Alt+\` | 手动请求新建议 (DirectCall，跳过防抖) |
+| `Tab` | 接受当前 ghost text |
+| `Esc` | 取消/隐藏当前 ghost text |
+
+## 连接状态
+
+IDE 右下角状态栏显示连接状态：
+
+| 图标 | 状态 | 含义 |
+|------|------|------|
+| `Llama …` | UNKNOWN | 初始 / 未探活 |
+| `Llama ⟳` | CONNECTING | 正在探活 |
+| `Llama ✓` | READY | 服务器可用 |
+| `Llama ✗` | OFFLINE | 连不上 / 超时 |
+| `Llama ⚠` | ERROR | 协议错误 / HTTP 5xx |
+
+连续失败 3 次后熔断，指数退避 (2s → 60s)。点击状态栏可解除熔断或打开设置。
 
 ## 配置
 
 Settings → Tools → LLM Idea Completion:
 
-| 配置项 | 默认值 | 说明 |
-|---|---|---|
+### 连接
+
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
+| 后端 | `LLAMA_CPP` | LLAMA_CPP / DEEPSEEK_API |
 | Server URL | `http://127.0.0.1:8080` | llama.cpp server 地址 |
+| API Key | (空) | DeepSeek API Key (走系统 keystore) |
+| API Base URL | `https://api.deepseek.com` | DeepSeek API 地址 |
+| API 模型 | `deepseek-v4-flash` | DeepSeek 模型名 |
 | Model alias | `qwen-7b-coder` | 仅显示用 |
 | Model variant | `base` | base / instruct |
-| Temperature | `0.0` | inline 补全建议贪心 |
-| n_predict | `64` | 单次最大生成 token |
+
+### 生成参数
+
+| 字段 | 默认值 | 范围 | 说明 |
+|------|--------|------|------|
+| Temperature | `0.2` | 0.0–2.0 | 采样温度 |
+| n_predict | `128` | 1–4096 | 最大生成 token 数 |
+
+### 触发行为
+
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
+| 启用 LLM 补全 | ✅ | 总开关 |
+| 打字时自动触发 | ✅ | 关闭后只能用 Alt+\ |
 | Debounce (ms) | `300` | 自动触发防抖 |
-| Auto trigger | `true` | 打字自动触发 |
-| Prefix chars | `6000` | 光标前 context 截断(近似 token,4 字符/token) |
-| Suffix chars | `2000` | 光标后 context 截断 |
 
-配置改完即时生效,无需重启 IDE。
+### 上下文预算 (字符数)
 
-## FIM 请求格式
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
+| Prefix chars | `6000` | 光标前保留末尾 |
+| Suffix chars | `2000` | 光标后保留开头 |
+| Context chars | `28000` | 模型上下文窗口 |
+| Max file chars | `200000` | 超过此大小的文件跳过 |
+| Disabled languages | (空) | 逗号分隔语言 ID |
 
-对齐 llama.cpp `/completion` 端点 + Qwen2.5-Coder FIM 模板:
+### 补全模式
 
-```json
-{
-  "prompt": "<|fim_prefix|>{光标前}<|fim_suffix|>{光标后}<|fim_middle|>",
-  "n_predict": 64,
-  "temperature": 0,
-  "samplers": ["top_k"],
-  "top_k": 1,
-  "stream": false,
-  "stop": ["\n\n"]
-}
-```
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
+| Completion mode | `MULTI_LINE` | SINGLE_LINE / MULTI_LINE |
+| Max new lines | `64` | 补全结果最大行数 |
+| 文件元信息 | ✅ | 在 prompt 中加入文件名/语言 ID |
+| Prompt 缓存 | ❌ | llama.cpp cache_prompt |
+| 流式补全 | ❌ | SSE 逐 token 推送 |
 
-非流式:一次请求等完整返回,ghost text 一次到位。后续可升级为流式逐字浮现。
+### 跨文件上下文
 
-## 防抖与取消机制
-
-`LlamaCompletionProvider` 继承 `DebouncedInlineCompletionProvider`(2023.3 API):
-- **防抖**:打字事件经 `getDebounceDelay` 配置的毫秒数(默认 300ms)延时后才真正发请求
-- **取消在途请求**:用户继续打字时,父类自动取消上次未完成的 suspend coroutine,避免旧请求覆盖新光标位置
-- **手动触发跳过防抖**:`Alt+\` 触发 `InlineCompletionEvent.DirectCall`,立即发请求
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
+| Cross-file context | `NONE` | NONE / IMPORTS / SYMBOLS |
+| Cross-file max chars | `2000` | 跨文件片段总字符上限 |
 
 ## 项目结构
 
 ```
-src/main/
-├── kotlin/com/llmidea/completion/
-│   ├── LlmIdeaPlugin.kt                 # ApplicationService 入口
-│   ├── config/
-│   │   ├── CompletionSettings.kt        # @State 持久化配置
-│   │   └── CompletionConfigurable.kt    # Settings UI
-│   ├── completion/
-│   │   ├── LlamaCompletionProvider.kt   # DebouncedInlineCompletionProvider
-│   │   ├── LlamaClient.kt               # HTTP /completion + 探活
-│   │   └── FimPromptBuilder.kt          # Qwen FIM prompt 拼装
-│   └── action/
-│       └── TriggerCompletionAction.kt   # Alt+\ 手动触发
-└── resources/META-INF/plugin.xml
+src/main/kotlin/com/llmidea/completion/
+├── action/
+│   └── TriggerCompletionAction.kt      # Alt+\ 手动触发
+├── completion/
+│   ├── LlamaCompletionProvider.kt       # DebouncedInlineCompletionProvider
+│   ├── LlamaClient.kt                   # llama.cpp HTTP 客户端 (可取消)
+│   ├── OpenAiFimClient.kt               # DeepSeek API 客户端
+│   ├── FimPromptBuilder.kt              # Qwen FIM prompt 拼装
+│   ├── CompletionSanitizer.kt           # 结果清洗 (特殊 token / 围栏 / 去重)
+│   ├── ContextBudget.kt                 # 上下文预算分配
+│   ├── ContextTruncator.kt              # 行边界 + code point 截断
+│   ├── CrossFileContextGatherer.kt      # 跨文件上下文收集
+│   ├── LanguageGate.kt                  # 按语言 ID 过滤
+│   └── FailureNotifier.kt               # 手动失败气球通知
+├── config/
+│   ├── CompletionSettings.kt            # @State 持久化配置
+│   ├── CompletionConfigurable.kt        # 设置页 UI
+│   ├── CompletionSettingsValidator.kt   # 配置校验
+│   └── ApiKeyStore.kt                   # API Key 安全存储 (PasswordSafe)
+└── conn/
+    ├── LlamaConnectionService.kt        # 应用级服务 (状态机 / 熔断 / 路由)
+    ├── ConnectionModels.kt              # 状态枚举 / 退避计算
+    ├── ConnectionStateTransition.kt     # 状态转移纯函数
+    ├── ConnectionStatusBarWidget.kt     # 状态栏 widget
+    └── ConnectionStatusText.kt          # 状态文本格式化
 ```
+
+## 关键特性
+
+### 可取消 HTTP 请求
+
+`HttpClient.sendAsync()` + `suspendCancellableCoroutine`，协程取消时同步 `Future.cancel()`，旧推理不占用 server 槽位。响应返回后校验文档 modification stamp，旧版本响应不展示。
+
+### 结果清洗
+
+`CompletionSanitizer` 去除 `<|fim_prefix|>` 等特殊 token、Markdown 围栏、NUL 控制字符，计算 suffix 最长安全重叠并去重，保留前导缩进。
+
+### 配置校验
+
+`CompletionSettingsValidator` 纯函数校验，`apply()` 时全字段通过再原子写回，非法输入抛 `ConfigurationException`。`loadState()` 后自动规范化损坏值。
+
+### 熔断与退避
+
+连续失败 3 次后熔断，指数退避 (2s → 4s → 8s → 60s)。手动触发、配置变更、测试连接时立即解除熔断。
 
 ## 验证记录
 
-- ✅ `./gradlew compileKotlin` 通过(2023.3 API 全部正确)
-- ✅ `./gradlew runIde` 沙盒 IDE 启动,插件加载无 `Plugin to blame` 报错
-- ✅ Base 模型 FIM 输出干净(27 token 自然 EOS,无越界)
-- ✅ 投机解码 88% 接受率,103 tok/s
-- ✅ 端到端:沙盒 IDE 打字 → plugin 自动触发 → server 收到 POST /completion 200 → ghost text 显示
-
-## 已知限制
-
-- 单行/单块补全:`stop=["\n\n"]` 在双换行处停,适合补单行表达式或单个函数体片段;不适合补整段多行函数(可改 `stop` 调整)
-- 非流式:ghost text 一次出现,没有逐字浮现动效
-- 无状态指示:右下角没有连接状态 icon(plan 中第 7 项的 StatusWidget 未实现)
-- 跨 IDE 兼容:目标 2023.3+,更低版本(2023.1/2023.2)无 inline completion API
+- ✅ `.\gradlew.bat compileKotlin` 通过
+- ✅ `.\gradlew.bat runIde` 沙盒 IDE 启动，插件加载无报错
+- ✅ 手动触发 `Alt+\` 正确走 DirectCall 路径
+- ✅ HTTP 请求可取消，旧响应不污染新文档
+- ✅ 非法配置无法应用，损坏 XML 自动规范化
+- ✅ 特殊 token / 围栏 / 控制字符 / suffix 重复全部清洗
+- ✅ 状态栏显示连接状态，熔断后自动触发不发请求
+- ✅ 核心 FIM、清洗、HTTP、配置、状态组件均有自动测试
