@@ -52,6 +52,119 @@ cd idea-completion-plugin
 
 ---
 
+## 启动配置
+
+### 系统要求
+
+插件本身不依赖任何外部服务即可加载，但以下功能需要对应的可执行文件：
+
+| 组件 | 可执行文件 | 来源 | 用途 |
+|------|-----------|------|------|
+| 代码补全 | `llama-server`（或 `llama-server.exe`） | [llama.cpp](https://github.com/ggml-org/llama.cpp) 构建产物 | 提供 `/completion` 端点，加载 Qwen2.5-Coder 等补全模型 |
+| RAG 索引 | 同上 `llama-server` | 同上 | 提供 `/embedding` 端点，加载 bge-small 等嵌入模型 |
+| 启停脚本 | 任意 `.bat` / `.cmd` / `.ps1` / `.sh` | 用户自行编写 | 一键启动/停止大模型进程 |
+
+### 两种启动路径
+
+#### 路径一：仅代码补全（推荐入门）
+
+只需一个运行中的 llama.cpp server 加载补全模型：
+
+```bash
+# 手动启动
+llama-server --model qwen2.5-coder-7b.Q4_K_M.gguf --port 8080 --ctx-size 32768
+```
+
+插件配置：
+- 后端：`LLAMA_CPP`
+- Server URL：`http://127.0.0.1:8080`
+- 点击「测试连接」确认
+
+#### 路径二：代码补全 + RAG 增量索引
+
+补全 server 和 embedding server 独立运行在不同端口，互不干扰：
+
+```bash
+# 终端 1：补全 server（端口 8080）
+llama-server --model qwen2.5-coder-7b.Q4_K_M.gguf --port 8080 --ctx-size 32768
+
+# 终端 2：embedding server（端口 8089，自动启动时无需手动执行）
+llama-server --model bge-small-en-v1.5-q8_0.gguf --embedding --port 8089 --host 127.0.0.1
+```
+
+插件配置：
+- 启用 RAG：✅
+- 启用持续增量索引：✅
+- 自动启动 embedding server：✅（插件内置 35MB GGUF 模型，自动提取并启动）
+
+### llama-server 查找顺序
+
+插件启动 embedding server 时，自动按以下顺序查找 `llama-server` 可执行文件：
+
+1. **启动脚本同目录** — 如果配置了启动脚本，优先查找脚本所在目录
+2. **启动脚本的 `cd` 工作目录** — 解析 `.bat`/`.cmd` 中的 `cd /d`、`chdir`、`pushd` 指令，找到对应目录
+3. **系统 PATH** — 最后在 `PATH` 环境变量中查找
+
+无需手动指定路径，也无需复制 llama-server 到特定位置。
+
+### 大模型启停脚本（可选）
+
+如果希望从 IDE 状态栏一键启停大模型，可以配置启停脚本路径。
+
+#### 启动脚本（start.bat 示例）
+
+```batch
+@echo off
+start "llama-server" /B llama-server ^
+  --model C:\models\qwen2.5-coder-7b.Q4_K_M.gguf ^
+  --port 8080 ^
+  --ctx-size 32768 ^
+  --temp 0.2
+```
+
+关键点：
+- 使用 `start` 或 `&` 让脚本在后台运行，不阻塞 IDE
+- 路径建议用绝对路径，避免工作目录问题
+- 保存为 ANSI 编码（插件会自动处理编码问题）
+
+#### 停止脚本（stop.bat 示例）
+
+```batch
+@echo off
+taskkill /IM llama-server.exe /F
+```
+
+#### 配置步骤
+
+1. 设置页 → 大模型启停脚本
+2. 启动脚本：选择你的 `start.bat` 或 `start.sh`
+3. 停止脚本：选择你的 `stop.bat` 或 `stop.sh`
+4. 点击「测试连接」确认 server 可用
+
+配置后，状态栏点击连接图标会显示「启动大模型」/「停止大模型」选项。
+
+### Embedding server 自动启动
+
+RAG 功能启用后，插件会自动管理 embedding server 的生命周期：
+
+- **首次启动**：从插件 classpath 提取内置 `bge-small-en-v1.5-q8_0.gguf`（35MB）到 `{IDE 系统目录}/llmidea-rag/`，然后启动 `llama-server --embedding --port 8089`
+- **后续启动**：模型文件已存在则直接使用，无需重新提取
+- **端口变更**：修改设置页的 Embedding 端口后，旧进程自动停止
+- **自动停止**：项目关闭时不自动停止（可复用），IDE 退出时由操作系统清理
+
+> 注意：embedding server 需要系统 PATH 中有 `llama-server` 可执行文件。如果找不到，插件会提示「未找到 llama-server 可执行文件」，此时需将 llama.cpp 构建目录加入 PATH，或配置启动脚本（插件会从脚本同目录查找）。
+
+### 验证启动
+
+配置完成后，在设置页点击「测试连接」：
+
+- ✅ 成功：显示「已连接：http://127.0.0.1:8080」
+- ❌ 失败：显示具体原因（服务器未启动 / 端口不对 / HTTP 错误等）
+
+状态栏也会实时反映连接状态（见[连接状态与排错](#连接状态与排错)）。
+
+---
+
 ## 后端配置
 
 ### 本地 llama.cpp
