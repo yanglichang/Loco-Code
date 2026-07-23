@@ -88,6 +88,51 @@ InlineCompletionSuggestion.withFlow  ── ghost text 渐进或一次性展示
 .\gradlew.bat buildPlugin   # 打包 ZIP 到 build/distributions/
 ```
 
+## 启动配置
+
+### 系统要求
+
+插件需要 `llama-server` 可执行文件（[llama.cpp](https://github.com/ggml-org/llama.cpp) 构建产物）用于代码补全和 RAG embedding。插件会自动按以下顺序查找：
+
+1. 启动脚本同目录
+2. 启动脚本的 `cd` 工作目录（解析 `.bat`/`.cmd`）
+3. 系统 PATH
+
+### 两种启动路径
+
+**路径一：仅代码补全（推荐入门）**
+
+手动启动一个 llama-server 加载补全模型：
+
+```bash
+llama-server --model qwen2.5-coder-7b.Q4_K_M.gguf --port 8080 --ctx-size 32768
+```
+
+**路径二：补全 + RAG 增量索引**
+
+补全 server 与 embedding server 独立运行在不同端口：
+
+```bash
+# 终端 1：补全 server（端口 8080）
+llama-server --model qwen2.5-coder-7b.Q4_K_M.gguf --port 8080 --ctx-size 32768
+
+# 终端 2：embedding server（端口 8089，自动启动时无需手动执行）
+llama-server --model bge-small-en-v1.5-q8_0.gguf --embedding --port 8089
+```
+
+### 启停脚本（可选）
+
+配置启停脚本后，可从状态栏一键启停大模型：
+
+```batch
+@echo off
+start "llama-server" /B llama-server --model C:\models\qwen.gguf --port 8080 --ctx-size 32768
+```
+
+### Embedding server 自动启动
+
+启用 RAG 后，插件自动提取内置 35MB 的 `bge-small` 模型并启动 embedding server（默认 8089 端口），无需手动配置。
+
 ## 使用
 
 1. 配置后端：Settings → Tools → LLM Idea Completion

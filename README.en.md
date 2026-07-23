@@ -65,6 +65,47 @@ File PSI tree
 4. Start typing — ghost text appears after 300ms debounce
 5. `Tab` to accept, `Esc` to dismiss, `Alt+\` to manually trigger
 
+## Startup Configuration
+
+### System Requirements
+
+The plugin requires `llama-server` (from [llama.cpp](https://github.com/ggml-org/llama.cpp)) for code completion and RAG embedding. It searches in this order:
+
+1. Start script directory
+2. `cd` working directory in `.bat`/`.cmd` scripts
+3. System PATH
+
+### Two Startup Paths
+
+**Path 1: Completion only (recommended for beginners)**
+
+```bash
+llama-server --model qwen2.5-coder-7b.Q4_K_M.gguf --port 8080 --ctx-size 32768
+```
+
+**Path 2: Completion + RAG incremental indexing**
+
+```bash
+# Terminal 1: completion server (port 8080)
+llama-server --model qwen2.5-coder-7b.Q4_K_M.gguf --port 8080 --ctx-size 32768
+
+# Terminal 2: embedding server (port 8089, auto-started by plugin)
+llama-server --model bge-small-en-v1.5-q8_0.gguf --embedding --port 8089
+```
+
+### Start/Stop Scripts (optional)
+
+Configure scripts to start/stop the model from the status bar:
+
+```batch
+@echo off
+start "llama-server" /B llama-server --model C:\models\qwen.gguf --port 8080 --ctx-size 32768
+```
+
+### Embedding Server Auto-Start
+
+When RAG is enabled, the plugin automatically extracts the built-in 35MB `bge-small` model and starts the embedding server (port 8089 by default). No manual setup required.
+
 ## Build
 
 ```bash
