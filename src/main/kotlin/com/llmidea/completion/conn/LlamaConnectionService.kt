@@ -2,25 +2,39 @@ package com.llmidea.completion.conn
 
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.llmidea.completion.completion.Candidate
+import com.llmidea.completion.completion.CandidateSource
 import com.llmidea.completion.completion.CompletionCallParams
+import com.llmidea.completion.completion.CompletionSanitizer
+import com.llmidea.completion.completion.ContextTruncator
 import com.llmidea.completion.completion.FimPromptBuilder
 import com.llmidea.completion.completion.LlamaClient
 import com.llmidea.completion.completion.LlamaResponse
+import com.llmidea.completion.completion.LogprobsClient
 import com.llmidea.completion.completion.OpenAiFimClient
+import com.llmidea.completion.completion.Ranker
 import com.llmidea.completion.completion.StreamingEvent
 import com.llmidea.completion.config.ApiKeyStore
 import com.llmidea.completion.config.CompletionSettings
+import com.llmidea.completion.rag.EmbeddingServerRunner
+import com.llmidea.completion.rag.RagRetriever
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
+import com.intellij.openapi.project.Project
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
 import kotlin.system.measureTimeMillis
 
 /**
@@ -57,7 +71,9 @@ data class FimRequestData(
     val metadata: CharSequence? = null,
     val crossFileContext: CharSequence? = null,
     val params: CompletionCallParams,
-    val allowMetadataOnly: Boolean = false
+    val allowMetadataOnly: Boolean = false,
+    val ragContext: CharSequence? = null,
+    val graphContext: CharSequence? = null
 )
 
 /**
@@ -74,6 +90,7 @@ class LlamaConnectionService : Disposable {
 
     private val client = LlamaClient()
     private val openAiClient = OpenAiFimClient()
+    private val logprobsClient = LogprobsClient()
     private val scope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
 
     private val _status = MutableStateFlow(ConnectionStatus(ConnectionState.UNKNOWN))
@@ -83,6 +100,43 @@ class LlamaConnectionService : Disposable {
     private val circuitOpenUntil = AtomicLong(0L)
 
     val llamaClient: LlamaClient get() = client
+
+    /**
+     * Phase 1:后台预计算 RAG 上下文(不阻塞补全路径)。
+     * 在 [scope] 协程中执行,结果存入 [RagRetriever] 缓存。
+     * 如果 embedding server 未运行且配置了自动启动,先启动它。
+     */
+    fun prefetchRag(project: Project, query: String, filePath: String, maxChars: Int) {
+        scope.launch {
+            if (!ensureEmbeddingServer()) return@launch
+            RagRetriever.prefetch(project, query, filePath, maxChars)
+        }
+    }
+
+    suspend fun retrieveRag(
+        project: Project,
+        query: String,
+        filePath: String,
+        maxChars: Int
+    ): String {
+        if (!ensureEmbeddingServer()) return ""
+        return RagRetriever.retrieve(project, query, filePath, maxChars)
+    }
+
+    /**
+     * Phase 1:确保 embedding server 已启动。
+     * 如果 RAG 已启用、配置了自动启动且 server 未运行,则启动它。
+     */
+    fun ensureEmbeddingServer(): Boolean {
+        val settings = CompletionSettings.instance
+        if (!settings.autoStartEmbedding) return true
+        val runner = EmbeddingServerRunner.instance
+        if (runner.isRunning()) return true
+        log().info("auto-starting embedding server for RAG")
+        val result = runner.start()
+        log().info("embedding server: $result")
+        return runner.isRunning()
+    }
 
     companion object {
         val instance: LlamaConnectionService
@@ -94,28 +148,36 @@ class LlamaConnectionService : Disposable {
      *  - LLAMA_CPP: GET /health;
      *  - DEEPSEEK_API: GET /models(带 auth header)。
      */
-    suspend fun probe(): ConnectionStatus {
-        publish(state = ConnectionState.CONNECTING)
-        val settings = CompletionSettings.instance
+    suspend fun probe(
+        backend: String = CompletionSettings.instance.backend,
+        serverUrl: String = CompletionSettings.instance.serverUrl,
+        apiKey: String? = null,
+        apiBaseUrl: String = CompletionSettings.instance.apiBaseUrl,
+        updateStatus: Boolean = true
+    ): ConnectionStatus {
+        if (updateStatus) publish(state = ConnectionState.CONNECTING)
         val ok = try {
-            when (settings.backend) {
+            when (backend) {
                 CompletionSettings.DEEPSEEK_API_BACKEND -> {
-                    val apiKey = ApiKeyStore.instance.load()
-                    if (apiKey.isNullOrBlank()) {
+                    val resolvedApiKey = apiKey ?: ApiKeyStore.instance.load()
+                    if (resolvedApiKey.isNullOrBlank()) {
                         log().warn("probe: DeepSeek API key not configured")
                         false
                     } else {
-                        openAiClient.ping(apiKey, settings.apiBaseUrl)
+                        openAiClient.ping(resolvedApiKey, apiBaseUrl)
                     }
                 }
-                else -> client.ping()
+                else -> client.ping(serverUrl)
             }
         } catch (_: kotlinx.coroutines.CancellationException) {
             throw kotlinx.coroutines.CancellationException()
         } catch (_: Exception) {
             false
         }
-        return if (ok) {
+        return if (!updateStatus) {
+            if (ok) ConnectionStatus(ConnectionState.READY)
+            else ConnectionStatus(ConnectionState.OFFLINE, ErrorCategory.OFFLINE, "health check failed")
+        } else if (ok) {
             recordSuccess()
         } else {
             recordFailure(ErrorCategory.OFFLINE, "health check failed")
@@ -151,14 +213,15 @@ class LlamaConnectionService : Disposable {
                         if (apiKey.isNullOrBlank()) {
                             LlamaResponse.ProtocolError("DeepSeek API key 未配置")
                         } else {
-                            // 把 metadata/crossFile prepend 到 prefix 前。
-                            val fullPrefix = buildApiPrefix(
-                                data.prefix, data.metadata, data.crossFileContext
-                            )
-                            openAiClient.complete(
-                                fullPrefix, data.suffix.toString(),
-                                data.params, apiKey, settings.apiBaseUrl, settings.apiModel
-                            )
+                            val context = ApiContextBuilder.build(data)
+                            if (context == null) {
+                                LlamaResponse.Empty
+                            } else {
+                                openAiClient.complete(
+                                    context.prefix, context.suffix,
+                                    data.params, apiKey, settings.apiBaseUrl, settings.apiModel
+                                )
+                            }
                         }
                     }
                     else -> {
@@ -167,7 +230,9 @@ class LlamaConnectionService : Disposable {
                             data.prefix, data.suffix, data.effPrefix, data.effSuffix,
                             metadata = data.metadata,
                             allowMetadataOnly = data.allowMetadataOnly,
-                            crossFileContext = data.crossFileContext
+                            crossFileContext = data.crossFileContext,
+                            ragContext = data.ragContext,
+                            graphContext = data.graphContext
                         )
                         if (fimPrompt == null) {
                             LlamaResponse.Empty
@@ -192,10 +257,7 @@ class LlamaConnectionService : Disposable {
                 CompletionOutcome.Content(resp.content)
             }
             LlamaResponse.Empty -> {
-                // 可达但空结果:不视为失败,但状态保持 READY(若此前未知则置 READY)。
-                if (_status.value.state != ConnectionState.READY) {
-                    publish(ConnectionState.READY, lastErrorCategory = null, lastReason = "")
-                }
+                recordSuccess()
                 CompletionOutcome.Empty
             }
             is LlamaResponse.HttpError -> {
@@ -218,6 +280,214 @@ class LlamaConnectionService : Disposable {
                 recordFailure(cat, "连接失败: ${resp.message}")
                 CompletionOutcome.Unavailable(cat, "无法连接服务器")
             }
+        }
+    }
+
+    /**
+     * 多候选补全(Phase 2):生成 N 个候选 → 清洗 → 评分 → 排序 → 取最优。
+     *
+     * 候选生成策略按 backend 自动选择:
+     *  - **DEEPSEEK_API**:一次请求带 `n=N` 参数,返回 N 个 choices(零额外延迟);
+     *  - **LLAMA_CPP**:N 次并行请求,每次用不同 `seed`(延迟 = 最慢的一个)。
+     *
+     * 评分策略:
+     *  - `rankerEnabled=true`:对每个候选调 [LogprobsClient.score] 获取主模型 logprobs 评分;
+     *  - `rankerEnabled=false` 或评分失败:退化为 [Ranker.heuristicScore] 启发式兜底。
+     *
+     * 降级:
+     *  - 仅 1 个有效候选 → 直接返回,跳过排序;
+     *  - 0 个候选 → 返回 [CompletionOutcome.Empty];
+     *  - 全部请求失败 → 记一次失败(不 N 倍放大熔断计数),返回 [Unavailable]。
+     *
+     * @param data FIM 请求数据(与 [requestCompletion] 同构)
+     * @param n    候选数量(≥2)
+     * @return 最优候选的 [CompletionOutcome]
+     */
+    suspend fun requestMultiCandidate(data: FimRequestData, n: Int): CompletionOutcome {
+        val log = com.intellij.openapi.diagnostic.logger<LlamaConnectionService>()
+        // 熔断冷却期内直接拒绝。
+        if (isCircuitOpen()) {
+            val until = circuitOpenUntil.get()
+            val secs = ((until - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
+            return CompletionOutcome.Unavailable(
+                ErrorCategory.OFFLINE,
+                "服务器离线,${secs}s 后自动重试(或点击状态栏重试)"
+            )
+        }
+
+        val settings = CompletionSettings.instance
+        val reqId = UUID.randomUUID().toString().substring(0, 8)
+
+        log.info("Phase2 multi req=$reqId START backend=${settings.backend} n=$n rankerEnabled=${settings.rankerEnabled} rankerByLogprobs=${settings.rankerByLogprobs}")
+
+        // 1. 生成候选
+        val responses: List<LlamaResponse> = try {
+            when (settings.backend) {
+                CompletionSettings.DEEPSEEK_API_BACKEND -> {
+                    val apiKey = ApiKeyStore.instance.load()
+                    if (apiKey.isNullOrBlank()) {
+                        log.warn("multi req=$reqId DeepSeek API key 未配置")
+                        recordFailure(ErrorCategory.PROTOCOL_ERROR, "DeepSeek API key 未配置")
+                        return CompletionOutcome.Unavailable(
+                            ErrorCategory.PROTOCOL_ERROR,
+                            "DeepSeek API key 未配置"
+                        )
+                    }
+                    val context = ApiContextBuilder.build(data) ?: return CompletionOutcome.Empty
+                    val results = openAiClient.completeMulti(
+                        context.prefix, context.suffix,
+                        data.params, apiKey, settings.apiBaseUrl, settings.apiModel, n
+                    )
+                    results
+                }
+                else -> {
+                    // llama.cpp: N 次并行请求,不同 seed
+                    val fimPrompt = FimPromptBuilder.build(
+                        data.prefix, data.suffix, data.effPrefix, data.effSuffix,
+                        metadata = data.metadata,
+                        allowMetadataOnly = data.allowMetadataOnly,
+                        crossFileContext = data.crossFileContext,
+                        ragContext = data.ragContext,
+                        graphContext = data.graphContext
+                    )
+                    if (fimPrompt == null) {
+                        return CompletionOutcome.Empty
+                    }
+                    coroutineScope {
+                        val deferreds = (1..n).map {
+                            async {
+                                val seedParam = Random.nextLong()
+                                try {
+                                    val r = client.complete(
+                                        fimPrompt,
+                                        data.params.copy(seed = seedParam)
+                                    )
+                                    r
+                                } catch (_: kotlinx.coroutines.CancellationException) {
+                                    throw kotlinx.coroutines.CancellationException()
+                                } catch (e: Exception) {
+                                    LlamaResponse.ConnectError(e.message ?: "request failed")
+                                }
+                            }
+                        }
+                        deferreds.awaitAll()
+                    }
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("multi req=$reqId candidate generation failed: ${e.message}")
+            recordFailure(ErrorCategory.OFFLINE, "多候选生成异常: ${e.message}")
+            return CompletionOutcome.Unavailable(
+                ErrorCategory.OFFLINE,
+                "多候选生成失败: ${e.message}"
+            )
+        }
+
+        val rawCandidates = responses.filterIsInstance<LlamaResponse.Ok>().map { it.content }
+        if (rawCandidates.isEmpty()) {
+            val failure = responses.firstOrNull { it !is LlamaResponse.Empty }
+            if (failure != null) {
+                return multiFailureOutcome(failure, reqId)
+            }
+            recordSuccess()
+            return CompletionOutcome.Empty
+        }
+
+        // 2. 只为去重和排序生成清洗视图；最终返回原文，由 Provider 统一清洗一次。
+        val boundedSuffix = ContextTruncator.takeSuffixHead(data.suffix, data.effSuffix).toString()
+        val prepared = rawCandidates
+            .map { raw -> raw to CompletionSanitizer.sanitize(raw, boundedSuffix, maxLines = settings.maxNewLines) }
+            .filter { it.second.isNotBlank() }
+            .distinctBy { it.second }
+        val cleaned = prepared.map { it.second }
+
+        log.info("Phase2 multi req=$reqId raw=${rawCandidates.size} cleaned=${cleaned.size} (after sanitize+dedup)")
+
+        if (cleaned.isEmpty()) {
+            recordSuccess()
+            return CompletionOutcome.Empty
+        }
+
+        if (cleaned.size == 1) {
+            // 只有一个有效候选 → 直接返回,跳过排序
+            log.info("Phase2 multi req=$reqId only 1 unique candidate, skipping ranker")
+            recordSuccess()
+            return CompletionOutcome.Content(prepared.first().first)
+        }
+
+        // 3. 评分
+        val useLogprobs = settings.rankerEnabled && settings.rankerByLogprobs
+        val candidates: List<Candidate> = if (useLogprobs) {
+            val serverUrl = if (settings.backend == CompletionSettings.DEEPSEEK_API_BACKEND) {
+                settings.serverUrl // DeepSeek 模式下 logprobs 评分仍用主模型 server(如有)
+            } else {
+                settings.serverUrl
+            }
+            cleaned.map { text ->
+                val score = try {
+                    logprobsClient.score(
+                        ContextTruncator.takePrefixTail(data.prefix, data.effPrefix).toString(),
+                        text,
+                        ContextTruncator.takeSuffixHead(data.suffix, data.effSuffix).toString(),
+                        serverUrl
+                    )
+                } catch (_: Exception) {
+                    Double.NEGATIVE_INFINITY
+                }
+                // logprobs 评分失败 → 启发式兜底
+                val finalScore = if (score == Double.NEGATIVE_INFINITY) {
+                    log.debug("Phase2 multi req=$reqId candidate logprobs failed, fallback to heuristic")
+                    Ranker.heuristicScore(
+                        text,
+                        ContextTruncator.takeSuffixHead(data.suffix, data.effSuffix).toString()
+                    )
+                } else {
+                    score
+                }
+                val source = if (settings.backend == CompletionSettings.DEEPSEEK_API_BACKEND) {
+                    CandidateSource.DEEPSEEK_N
+                } else {
+                    CandidateSource.LLAMA_CPP_PARALLEL
+                }
+                Candidate(text, finalScore, source)
+            }
+        } else {
+            // 启发式评分
+            cleaned.map { text ->
+                val source = if (settings.backend == CompletionSettings.DEEPSEEK_API_BACKEND) {
+                    CandidateSource.DEEPSEEK_N
+                } else {
+                    CandidateSource.LLAMA_CPP_PARALLEL
+                }
+                Candidate(
+                    text,
+                    Ranker.heuristicScore(
+                        text,
+                        ContextTruncator.takeSuffixHead(data.suffix, data.effSuffix).toString()
+                    ),
+                    source
+                )
+            }
+        }
+
+        // 4. 排序取最优
+        val best = Ranker.pickBest(candidates)
+        recordSuccess()
+
+        if (best != null) {
+            val scoreSummary = candidates.sortedByDescending { it.score }.mapIndexed { index, candidate ->
+                "#$index=${String.format("%.4f", candidate.score)}"
+            }
+            log.info(
+                "Phase2 multi req=$reqId RANKER ${if (useLogprobs) "logprobs" else "heuristic"} " +
+                    "scores=$scoreSummary"
+            )
+            val rawBest = prepared.first { it.second == best.text }.first
+            return CompletionOutcome.Content(rawBest)
+        } else {
+            return CompletionOutcome.Empty
         }
     }
 
@@ -250,19 +520,24 @@ class LlamaConnectionService : Disposable {
         val reqId = UUID.randomUUID().toString().substring(0, 8)
         val settings = CompletionSettings.instance
         var sawToken = false
-        val elapsed = measureTimeMillis { }
+        val startedAt = System.currentTimeMillis()
 
         // DeepSeek API 回退非流式:一次性请求 → 包装成 Token + Done。
         if (settings.backend == CompletionSettings.DEEPSEEK_API_BACKEND) {
             val apiKey = ApiKeyStore.instance.load()
             if (apiKey.isNullOrBlank()) {
+                recordFailure(ErrorCategory.PROTOCOL_ERROR, "DeepSeek API key 未配置")
                 emit(StreamingEvent.ProtocolError("DeepSeek API key 未配置"))
                 return@flow
             }
-            val fullPrefix = buildApiPrefix(data.prefix, data.metadata, data.crossFileContext)
+            val context = ApiContextBuilder.build(data)
+            if (context == null) {
+                emit(StreamingEvent.Done)
+                return@flow
+            }
             val resp = try {
                 openAiClient.complete(
-                    fullPrefix, data.suffix.toString(),
+                    context.prefix, context.suffix,
                     data.params, apiKey, settings.apiBaseUrl, settings.apiModel
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -283,14 +558,12 @@ class LlamaConnectionService : Disposable {
                     emit(StreamingEvent.Done)
                 }
                 LlamaResponse.Empty -> {
-                    if (_status.value.state != ConnectionState.READY) {
-                        publish(ConnectionState.READY, lastErrorCategory = null, lastReason = "")
-                    }
+                    recordSuccess()
                     emit(StreamingEvent.Done)
                 }
                 is LlamaResponse.HttpError -> {
                     val cat = ErrorClassifier.categoryOf(resp) ?: ErrorCategory.PROTOCOL_ERROR
-                    log().warn("deepseek req=$reqId HTTP ${resp.code} in ${elapsed}ms")
+                    log().warn("deepseek req=$reqId HTTP ${resp.code} in ${System.currentTimeMillis() - startedAt}ms")
                     recordFailure(cat, "HTTP ${resp.code}")
                     emit(StreamingEvent.HttpError(resp.code))
                 }
@@ -301,7 +574,7 @@ class LlamaConnectionService : Disposable {
                 }
                 is LlamaResponse.ConnectError -> {
                     val cat = ErrorClassifier.categoryOf(resp) ?: ErrorCategory.OFFLINE
-                    log().warn("deepseek req=$reqId connect error in ${elapsed}ms: ${resp.message}")
+                    log().warn("deepseek req=$reqId connect error in ${System.currentTimeMillis() - startedAt}ms: ${resp.message}")
                     recordFailure(cat, "连接失败: ${resp.message}")
                     emit(StreamingEvent.ConnectError(resp.message))
                 }
@@ -314,7 +587,9 @@ class LlamaConnectionService : Disposable {
             data.prefix, data.suffix, data.effPrefix, data.effSuffix,
             metadata = data.metadata,
             allowMetadataOnly = data.allowMetadataOnly,
-            crossFileContext = data.crossFileContext
+            crossFileContext = data.crossFileContext,
+            ragContext = data.ragContext,
+            graphContext = data.graphContext
         )
         if (fimPrompt == null) {
             emit(StreamingEvent.Done)
@@ -332,16 +607,13 @@ class LlamaConnectionService : Disposable {
                     }
                     StreamingEvent.Done -> {
                         if (!sawToken) {
-                            // 可达但无 token:等价于 Empty,不计失败
-                            if (_status.value.state != ConnectionState.READY) {
-                                publish(ConnectionState.READY, lastErrorCategory = null, lastReason = "")
-                            }
+                            recordSuccess()
                         }
                         emit(event)
                     }
                     is StreamingEvent.HttpError -> {
                         com.intellij.openapi.diagnostic.logger<LlamaConnectionService>()
-                            .warn("llama stream req=$reqId HTTP ${event.code} in ${elapsed}ms")
+                            .warn("llama stream req=$reqId HTTP ${event.code} in ${System.currentTimeMillis() - startedAt}ms")
                         val cat = ErrorClassifier.categoryOf(LlamaResponse.HttpError(event.code, "")) ?: ErrorCategory.PROTOCOL_ERROR
                         recordFailure(cat, "HTTP ${event.code}")
                         emit(event)
@@ -402,12 +674,16 @@ class LlamaConnectionService : Disposable {
         if (!result.success) return result.message
         // 等待模型加载,然后探活
         publish(ConnectionState.CONNECTING, lastReason = "启动中…")
-        try { kotlinx.coroutines.delay(3000) } catch (_: kotlinx.coroutines.CancellationException) { return "启动被取消" }
-        val status = probe()
-        return when (status.state) {
-            ConnectionState.READY -> "大模型已启动,连接正常"
-            else -> "脚本已执行,但服务器未就绪:${status.lastReason}"
-        }
+        val ready = kotlinx.coroutines.withTimeoutOrNull(30_000) {
+            var connected = false
+            while (!connected) {
+                kotlinx.coroutines.delay(1_000)
+                connected = probe().state == ConnectionState.READY
+            }
+            connected
+        } ?: false
+        if (ready) return "大模型已启动,连接正常"
+        return "脚本已执行,但服务器在 30 秒内未就绪"
     }
 
     /**
@@ -425,6 +701,9 @@ class LlamaConnectionService : Disposable {
         }
         val result = executeScript(scriptPath, "停止", waitForExit = true)
         if (!result.success) return result.message
+        if (client.ping(settings.serverUrl)) {
+            return "停止脚本已执行,但服务器仍可连接"
+        }
         // 停止后置 OFFLINE,重置熔断
         resetCircuit()
         publish(ConnectionState.OFFLINE, lastErrorCategory = ErrorCategory.OFFLINE, lastReason = "用户已停止")
@@ -437,26 +716,22 @@ class LlamaConnectionService : Disposable {
      * @param waitForExit true=等待进程结束(停止脚本);false=启动后立即返回(启动脚本,服务器长期运行)
      * 返回 [ScriptResult],失败时只记录原因,不抛异常。
      */
-    private fun executeScript(path: String, action: String, waitForExit: Boolean): ScriptResult {
+    private suspend fun executeScript(
+        path: String,
+        action: String,
+        waitForExit: Boolean
+    ): ScriptResult = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val file = java.io.File(path)
         if (!file.exists()) {
-            return ScriptResult(false, "${action}失败:脚本文件不存在 $path")
+            return@withContext ScriptResult(false, "${action}失败:脚本文件不存在 $path")
         }
 
-        // Windows .bat/.cmd:UTF-8 + LF 行尾会导致中文注释被 OEM 编码误解析。
-        // 读 UTF-8 → 去非 ASCII(只在注释里)→ 转 CRLF → 写临时 bat → 执行。
-        val (cmd, display) = if (path.lowercase().endsWith(".bat") || path.lowercase().endsWith(".cmd")) {
-            val tempBat = createAsciiTempBat(file)
-            val normalized = tempBat.absolutePath.replace('/', '\\')
-            val cmdStr = "\"$normalized\""
-            listOf("cmd", "/c", cmdStr) to "cmd /c $cmdStr"
-        } else {
-            buildCommand(path)
-        }
+        val (cmd, display) = buildCommand(path)
         log().info("${action}大模型:执行 $display")
-        return try {
+        try {
             val pb = ProcessBuilder(cmd)
             pb.redirectErrorStream(true)
+            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD)
             pb.directory(file.parentFile)
             val process = pb.start()
             // 关闭进程 stdin,防止 bat 中的 pause 阻塞等待输入
@@ -465,60 +740,29 @@ class LlamaConnectionService : Disposable {
             if (!waitForExit) {
                 // 启动脚本:服务器进程会长期运行,不等待
                 Thread.sleep(500)
-                if (!process.isAlive) {
-                    val output = try {
-                        process.inputStream.bufferedReader().use { it.readText().take(500) }
-                    } catch (_: Exception) { "" }
-                    return ScriptResult(false, "${action}失败:进程立即退出${if (output.isNotEmpty()) ", 输出: $output" else ""}")
+                if (process.isAlive) {
+                    ScriptResult(true, "${action}脚本已启动(后台运行)")
+                } else if (process.exitValue() == 0) {
+                    ScriptResult(true, "${action}脚本已执行")
+                } else {
+                    ScriptResult(false, "${action}失败:退出码 ${process.exitValue()}")
                 }
-                return ScriptResult(true, "${action}脚本已启动(后台运行)")
-            }
-
-            // 停止脚本:等待退出,带 10 秒超时
-            val output = try {
-                process.inputStream.bufferedReader().use { it.readText().take(500) }
-            } catch (_: Exception) { "" }
-            val finished = process.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)
-            if (!finished) {
-                process.destroyForcibly()
-                return ScriptResult(false, "${action}超时:脚本执行超过 10 秒,已强制终止")
-            }
-            val exitCode = process.exitValue()
-            if (exitCode == 0) {
-                if (output.isNotEmpty()) log().info("${action}脚本输出: $output")
-                ScriptResult(true, "${action}脚本执行成功")
             } else {
-                ScriptResult(false, "${action}失败:退出码 $exitCode${if (output.isNotEmpty()) ", 输出: $output" else ""}")
+                val finished = process.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)
+                if (!finished) {
+                    process.destroyForcibly()
+                    process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
+                    ScriptResult(false, "${action}超时:脚本执行超过 10 秒,已强制终止")
+                } else if (process.exitValue() == 0) {
+                    ScriptResult(true, "${action}脚本执行成功")
+                } else {
+                    ScriptResult(false, "${action}失败:退出码 ${process.exitValue()}")
+                }
             }
         } catch (e: Exception) {
             log().warn("${action}脚本执行异常: ${e.message}")
             ScriptResult(false, "${action}失败:${e.message}")
         }
-    }
-
-    /**
-     * 读取 UTF-8 编码的 bat 文件,去掉非 ASCII 字符(只在注释里),
-     * 将 LF 转成 CRLF,写入临时 .bat 文件返回。
-     *
-     * 解决:cmd.exe 用 OEM 编码读 bat,UTF-8 中文/特殊符号(如 —)被误解析为命令。
-     */
-    private fun createAsciiTempBat(original: java.io.File): java.io.File {
-        val content = original.readText(Charsets.UTF_8)
-        // 保留 ASCII(0x00-0x7F),其余字符替换为空格;LF → CRLF
-        val cleaned = StringBuilder(content.length + 16)
-        for (c in content) {
-            if (c.code <= 0x7F) {
-                cleaned.append(c)
-            } else {
-                cleaned.append(' ')
-            }
-        }
-        // 统一 CRLF
-        val crlf = cleaned.toString().replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
-        val temp = java.io.File.createTempFile("llama-idea-", ".bat")
-        temp.writeText(crlf, Charsets.US_ASCII)
-        temp.deleteOnExit()
-        return temp
     }
 
     /**
@@ -536,16 +780,15 @@ class LlamaConnectionService : Disposable {
         val normalized = if (isWindows) path.replace('/', '\\') else path
         return when {
             lower.endsWith(".bat") || lower.endsWith(".cmd") -> {
-                val cmdStr = "chcp 65001 >nul & \"$normalized\""
-                listOf("cmd", "/c", cmdStr) to "cmd /c $cmdStr"
+                val cmdStr = "chcp 65001 >nul & call \"$normalized\""
+                listOf("cmd", "/d", "/s", "/c", cmdStr) to "cmd /d /s /c $cmdStr"
             }
             lower.endsWith(".ps1") ->
                 listOf("powershell", "-ExecutionPolicy", "Bypass", "-File", normalized) to "powershell -File $normalized"
             lower.endsWith(".sh") ->
                 listOf("bash", normalized) to "bash $normalized"
             isWindows -> {
-                val cmdStr = "chcp 65001 >nul & \"$normalized\""
-                listOf("cmd", "/c", cmdStr) to "cmd /c $cmdStr"
+                listOf(normalized) to normalized
             }
             else ->
                 listOf(normalized) to normalized
@@ -554,25 +797,26 @@ class LlamaConnectionService : Disposable {
 
     private fun log() = com.intellij.openapi.diagnostic.logger<LlamaConnectionService>()
 
-    /**
-     * 把 metadata 和 crossFileContext 拼到 prefix 前面(第五阶段)。
-     * 仅 DeepSeek API backend 使用 —— llama.cpp 的 FIM prompt 拼装由 FimPromptBuilder 处理。
-     */
-    private fun buildApiPrefix(
-        prefix: CharSequence,
-        metadata: CharSequence?,
-        crossFileContext: CharSequence?
-    ): String {
-        if (metadata == null && crossFileContext == null) return prefix.toString()
-        val sb = StringBuilder(prefix.length + (metadata?.length ?: 0) + (crossFileContext?.length ?: 0) + 8)
-        if (metadata != null && metadata.isNotBlank()) {
-            sb.append(metadata).append('\n')
+    private fun multiFailureOutcome(response: LlamaResponse, reqId: String): CompletionOutcome {
+        return when (response) {
+            is LlamaResponse.HttpError -> {
+                val category = ErrorClassifier.categoryOf(response) ?: ErrorCategory.PROTOCOL_ERROR
+                log().warn("multi req=$reqId HTTP ${response.code}")
+                recordFailure(category, "HTTP ${response.code}")
+                CompletionOutcome.Unavailable(category, "服务器返回 HTTP ${response.code}")
+            }
+            is LlamaResponse.ProtocolError -> {
+                recordFailure(ErrorCategory.PROTOCOL_ERROR, "协议错误: ${response.message}")
+                CompletionOutcome.Unavailable(ErrorCategory.PROTOCOL_ERROR, "响应解析失败")
+            }
+            is LlamaResponse.ConnectError -> {
+                val category = ErrorClassifier.categoryOf(response) ?: ErrorCategory.OFFLINE
+                recordFailure(category, "连接失败: ${response.message}")
+                CompletionOutcome.Unavailable(category, "无法连接服务器")
+            }
+            is LlamaResponse.Ok -> CompletionOutcome.Content(response.content)
+            LlamaResponse.Empty -> CompletionOutcome.Empty
         }
-        if (crossFileContext != null && crossFileContext.isNotBlank()) {
-            sb.append(crossFileContext).append('\n')
-        }
-        sb.append(prefix)
-        return sb.toString()
     }
 
     /** 脚本执行结果。 */
@@ -584,7 +828,6 @@ class LlamaConnectionService : Disposable {
         if (System.currentTimeMillis() >= until) {
             // 冷却到期,自动解除熔断,允许下一次请求尝试。
             circuitOpenUntil.set(0L)
-            consecutiveFailures.set(0)
             return false
         }
         return true
@@ -625,5 +868,9 @@ class LlamaConnectionService : Disposable {
 
     override fun dispose() {
         scope.cancel()
+        // Phase 1:停止 embedding server
+        try {
+            EmbeddingServerRunner.instance.stop()
+        } catch (_: Exception) { /* ignore */ }
     }
 }

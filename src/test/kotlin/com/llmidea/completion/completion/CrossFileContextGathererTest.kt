@@ -56,6 +56,11 @@ class CrossFileContextGathererTest {
     }
 
     @Test
+    fun `formatImports never exceeds tiny budget`() {
+        assertEquals("", CrossFileContextGatherer.formatImports(listOf("import os"), 1))
+    }
+
+    @Test
     fun `formatImports stops adding when budget exhausted`() {
         val imports = (1..10).map { "import pkg$it" }
         val out = CrossFileContextGatherer.formatImports(imports, 50)

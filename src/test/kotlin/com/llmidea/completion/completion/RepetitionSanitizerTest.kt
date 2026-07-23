@@ -69,12 +69,22 @@ merge.setReceive(100);"""
     }
 
     @Test
-    fun `single line repeated 2 times truncated`() {
+    fun `short repeated lines are preserved`() {
         val raw = "merge.setId(x);\nmerge.setId(x);\nmerge.setId(x);"
         val result = sanitize(raw)
-        // 第二次出现时截断,只保留第1行
-        val lines = result.split('\n')
-        assertEquals(1, lines.size, "应只保留第1行,实际 ${lines.size}")
+        assertEquals(raw, result)
+    }
+
+    @Test
+    fun `normal repeated braces do not truncate code`() {
+        val raw = """if (first) {
+    handleFirst();
+}
+if (second) {
+    handleSecond();
+}
+return result;"""
+        assertEquals(raw, sanitize(raw))
     }
 
     @Test

@@ -35,7 +35,19 @@ object CompletionSettingsValidator {
         backend: String,
         apiKey: String,
         apiBaseUrl: String,
-        apiModel: String
+        apiModel: String,
+        ragEnabled: Boolean,
+        ragMaxChars: String,
+        graphEnabled: Boolean,
+        graphMaxChars: String,
+        embeddingModel: String,
+        autoIndex: Boolean,
+        embeddingPort: String,
+        autoStartEmbedding: Boolean,
+        multiCandidateEnabled: Boolean,
+        numCandidates: String,
+        rankerEnabled: Boolean,
+        rankerByLogprobs: Boolean
     ): ValidatedSettings {
         val url = serverUrl.trim()
         if (url.isEmpty()) {
@@ -184,6 +196,49 @@ object CompletionSettingsValidator {
             }
         }
 
+        // Phase 1:RAG / Graph 配置校验。
+        val ragMax = ragMaxChars.trim().toIntOrNull()
+            ?: throw ConfigurationException("RAG max chars 必须是整数")
+        if (ragMax < 0 || ragMax > CompletionSettings.MAX_RAG_MAX_CHARS) {
+            throw ConfigurationException(
+                "RAG max chars 必须在 0~${CompletionSettings.MAX_RAG_MAX_CHARS} 之间"
+            )
+        }
+
+        val graphMax = graphMaxChars.trim().toIntOrNull()
+            ?: throw ConfigurationException("Graph max chars 必须是整数")
+        if (graphMax < 0 || graphMax > CompletionSettings.MAX_GRAPH_MAX_CHARS) {
+            throw ConfigurationException(
+                "Graph max chars 必须在 0~${CompletionSettings.MAX_GRAPH_MAX_CHARS} 之间"
+            )
+        }
+
+        val embeddingModelVal = embeddingModel.trim()
+
+        // Phase 1:embedding server 端口校验。
+        val embeddingPortVal = embeddingPort.trim().toIntOrNull()
+            ?: throw ConfigurationException("Embedding 端口必须是整数")
+        if (embeddingPortVal < CompletionSettings.MIN_EMBEDDING_PORT ||
+            embeddingPortVal > CompletionSettings.MAX_EMBEDDING_PORT
+        ) {
+            throw ConfigurationException(
+                "Embedding 端口必须在 ${CompletionSettings.MIN_EMBEDDING_PORT}~" +
+                    "${CompletionSettings.MAX_EMBEDDING_PORT} 之间"
+            )
+        }
+
+        // Phase 2:多候选数量校验。
+        val numCandidatesVal = numCandidates.trim().toIntOrNull()
+            ?: throw ConfigurationException("候选数量必须是整数")
+        if (numCandidatesVal < CompletionSettings.MIN_NUM_CANDIDATES ||
+            numCandidatesVal > CompletionSettings.MAX_NUM_CANDIDATES
+        ) {
+            throw ConfigurationException(
+                "候选数量必须在 ${CompletionSettings.MIN_NUM_CANDIDATES}~" +
+                    "${CompletionSettings.MAX_NUM_CANDIDATES} 之间"
+            )
+        }
+
         return ValidatedSettings(
             serverUrl = url,
             temperature = temp,
@@ -203,7 +258,19 @@ object CompletionSettingsValidator {
             backend = backendVal,
             apiKey = apiKeyVal,
             apiBaseUrl = apiBaseUrlVal,
-            apiModel = apiModelVal
+            apiModel = apiModelVal,
+            ragEnabled = ragEnabled,
+            ragMaxChars = ragMax,
+            graphEnabled = graphEnabled,
+            graphMaxChars = graphMax,
+            embeddingModel = embeddingModelVal,
+            autoIndex = autoIndex,
+            embeddingPort = embeddingPortVal,
+            autoStartEmbedding = autoStartEmbedding,
+            multiCandidateEnabled = multiCandidateEnabled,
+            numCandidates = numCandidatesVal,
+            rankerEnabled = rankerEnabled,
+            rankerByLogprobs = rankerByLogprobs
         )
     }
 }
@@ -230,5 +297,17 @@ data class ValidatedSettings(
     val backend: String,
     val apiKey: String,
     val apiBaseUrl: String,
-    val apiModel: String
+    val apiModel: String,
+    val ragEnabled: Boolean,
+    val ragMaxChars: Int,
+    val graphEnabled: Boolean,
+    val graphMaxChars: Int,
+    val embeddingModel: String,
+    val autoIndex: Boolean,
+    val embeddingPort: Int,
+    val autoStartEmbedding: Boolean,
+    val multiCandidateEnabled: Boolean,
+    val numCandidates: Int,
+    val rankerEnabled: Boolean,
+    val rankerByLogprobs: Boolean
 )

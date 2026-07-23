@@ -22,6 +22,9 @@ dependencies {
         instrumentationTools()
         testFramework(TestFrameworkType.Platform)
     }
+    // Phase 1:RAG 向量存储。sqlite-jdbc 自带各平台原生 SQLite 库(Windows/macOS/Linux),
+    // 无需额外安装。向量存 BLOB 列,Kotlin 端做余弦相似度搜索。
+    implementation("org.xerial:sqlite-jdbc:3.45.1.0")
     testImplementation(kotlin("test"))
     testImplementation(kotlin("test-junit5"))
     testImplementation("org.junit.jupiter:junit-jupiter:5.9.3")
@@ -50,6 +53,16 @@ intellijPlatform {
             untilBuild = provider { null }
         }
     }
+}
+
+// Phase 1:Tree-sitter 原生库随插件分发。
+// 编译好的 tree-sitter 核心库与各语言语法库(.dll/.so/.dylib)放在
+// src/main/resources/native/<platform>/ 下,打包时复制到插件 ZIP 的 lib/native/ 目录,
+// 运行时由 TreeSitterLoader 用 System.load(absolutePath) 加载。
+// 当前仅提供 windows-x86_64 编译产物,其余平台后续补充;加载失败时降级。
+val copyNativeLibs by tasks.registering(Copy::class) {
+    from(layout.projectDirectory.dir("src/main/resources/native"))
+    into(layout.buildDirectory.dir("native-libs"))
 }
 
 tasks {

@@ -46,7 +46,9 @@ object FimPromptBuilder {
         suffixChars: Int,
         metadata: CharSequence? = null,
         allowMetadataOnly: Boolean = false,
-        crossFileContext: CharSequence? = null
+        crossFileContext: CharSequence? = null,
+        ragContext: CharSequence? = null,
+        graphContext: CharSequence? = null
     ): String? {
         require(prefixChars >= 0) { "prefixChars 不能为负: $prefixChars" }
         require(suffixChars >= 0) { "suffixChars 不能为负: $suffixChars" }
@@ -56,16 +58,26 @@ object FimPromptBuilder {
 
         val meta = if (metadata != null && !isBlank(metadata)) metadata.toString() else null
         val cross = if (crossFileContext != null && !isBlank(crossFileContext)) crossFileContext.toString() else null
+        val rag = if (ragContext != null && !isBlank(ragContext)) ragContext.toString() else null
+        val graph = if (graphContext != null && !isBlank(graphContext)) graphContext.toString() else null
 
         if (isBlank(p) && isBlank(s)) {
             // 两侧都空:只有显式允许 metadata-only 且 metadata 非空时才继续。
             if (!allowMetadataOnly || meta == null) return null
         }
 
-        return buildString(p.length + s.length + (meta?.length ?: 0) + (cross?.length ?: 0) + 64) {
+        return buildString(p.length + s.length + (meta?.length ?: 0) + (cross?.length ?: 0) + (rag?.length ?: 0) + (graph?.length ?: 0) + 64) {
             append("<|fim_prefix|>")
             if (meta != null) {
                 append(meta)
+                append('\n')
+            }
+            if (rag != null) {
+                append(rag)
+                append('\n')
+            }
+            if (graph != null) {
+                append(graph)
                 append('\n')
             }
             if (cross != null) {
@@ -98,6 +110,41 @@ object FimPromptBuilder {
         val budget = ContextBudget.totalBudget(settings.contextChars, nPredictReserveChars(settings))
         return ContextBudget.allocateWithCrossFile(
             settings.crossFileMaxChars, settings.prefixChars, settings.suffixChars, budget
+        )
+    }
+
+    /**
+     * 计算有效 RAG/跨文件/prefix/suffix 上限(Phase 1)。
+     *
+     * RAG 上下文优先从总预算扣除,余量给 crossFile,再余量给 prefix 和 suffix。
+     *
+     * @return [BudgetAllocation](rag, crossFile, prefix, suffix)
+     */
+    internal fun effectiveCapsWithRagAndCrossFile(settings: CompletionSettings): BudgetAllocation {
+        val budget = ContextBudget.totalBudget(settings.contextChars, nPredictReserveChars(settings))
+        return ContextBudget.allocateWithRagAndCrossFile(
+            settings.ragMaxChars,
+            settings.crossFileMaxChars,
+            settings.prefixChars,
+            settings.suffixChars,
+            budget
+        )
+    }
+
+    internal fun effectiveCapsWithOptionalContexts(
+        settings: CompletionSettings,
+        includeRag: Boolean,
+        includeGraph: Boolean,
+        includeCrossFile: Boolean
+    ): OptionalContextBudgetAllocation {
+        val budget = ContextBudget.totalBudget(settings.contextChars, nPredictReserveChars(settings))
+        return ContextBudget.allocateWithOptionalContexts(
+            ragWant = if (includeRag) settings.ragMaxChars else 0,
+            graphWant = if (includeGraph) settings.graphMaxChars else 0,
+            crossFileWant = if (includeCrossFile) settings.crossFileMaxChars else 0,
+            prefixWant = settings.prefixChars,
+            suffixWant = settings.suffixChars,
+            budget = budget
         )
     }
 

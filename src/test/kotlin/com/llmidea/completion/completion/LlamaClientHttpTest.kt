@@ -4,12 +4,16 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -159,7 +163,7 @@ class LlamaClientHttpTest {
     // ===== 第四阶段:stop tokens 参数化 =====
 
     @Test
-    fun `default stop tokens sends newline newline in request body`() = runBlocking {
+    fun `default stop tokens sends empty list in request body`() = runBlocking {
         var capturedBody: String? = null
         val url = startServer { ex ->
             capturedBody = String(ex.requestBody.readAllBytes(), Charsets.UTF_8)
@@ -170,7 +174,7 @@ class LlamaClientHttpTest {
         }
         client().complete("prompt", params(url))
         assertNotNull(capturedBody)
-        assertTrue(capturedBody!!.contains("\"stop\":[\"\\n\\n\"]"), "默认应发送 stop=[\\n\\n]")
+        assertTrue(capturedBody!!.contains("\"stop\":[]"), "MULTI_LINE 默认应发送空 stop")
     }
 
     @Test
@@ -342,5 +346,34 @@ class LlamaClientHttpTest {
         client().completeStreaming("prompt", params(url)).toList()
         assertNotNull(capturedBody)
         assertTrue(capturedBody!!.contains("\"stream\":true"), "流式请求应发送 stream:true")
+    }
+
+    @Test
+    fun `cancelling streaming closes body blocked on next line`() = runBlocking {
+        val tokenSeen = CompletableDeferred<Unit>()
+        val releaseServer = CountDownLatch(1)
+        val url = startServer { ex ->
+            ex.responseHeaders.set("Content-Type", "text/event-stream")
+            ex.sendResponseHeaders(200, 0)
+            ex.responseBody.write("data: {\"content\":\"x\",\"stop\":false}\n\n".toByteArray())
+            ex.responseBody.flush()
+            releaseServer.await(10, TimeUnit.SECONDS)
+            ex.close()
+        }
+
+        val job = launch {
+            client().completeStreaming("prompt", params(url)).collect { event ->
+                if (event is StreamingEvent.Token) tokenSeen.complete(Unit)
+            }
+        }
+        try {
+            withTimeout(3000) { tokenSeen.await() }
+            val started = System.currentTimeMillis()
+            job.cancel()
+            withTimeout(2000) { job.join() }
+            assertTrue(System.currentTimeMillis() - started < 1500)
+        } finally {
+            releaseServer.countDown()
+        }
     }
 }

@@ -136,10 +136,9 @@ class ConnectionStatusBarWidget(
 
         val step = object : BaseListPopupStep<String>("LLM 补全", items) {
             override fun onChosen(selectedValue: String?, finalChoice: Boolean): PopupStep<String>? {
-                if (selectedValue != null) {
-                    actions[selectedValue]?.invoke()
-                }
-                return null as PopupStep<String>?
+                val action = selectedValue?.let(actions::get) ?: return null
+                @Suppress("UNCHECKED_CAST")
+                return doFinalStep { action() } as PopupStep<String>?
             }
         }
 

@@ -73,7 +73,9 @@ object CrossFileContextGatherer {
     /** 纯函数:把 import 语句列表格式化为紧凑文本,按 [maxChars] 截断。 */
     internal fun formatImports(imports: List<String>, maxChars: Int): String {
         if (imports.isEmpty() || maxChars <= 0) return ""
-        val sb = StringBuilder("// imports:\n")
+        val header = "// imports:\n"
+        if (header.length > maxChars) return ""
+        val sb = StringBuilder(header)
         for (imp in imports) {
             if (sb.length + imp.length + 1 > maxChars) break
             sb.append(imp).append('\n')
@@ -139,7 +141,9 @@ object CrossFileContextGatherer {
     /** 纯函数:把 (文件名,签名文本) 列表格式化为紧凑文本,按 [maxChars] 截断。 */
     internal fun formatSymbols(signatures: List<Pair<String, String>>, maxChars: Int): String {
         if (signatures.isEmpty() || maxChars <= 0) return ""
-        val sb = StringBuilder("// related symbols:\n")
+        val title = "// related symbols:\n"
+        if (title.length > maxChars) return ""
+        val sb = StringBuilder(title)
         for ((name, sig) in signatures) {
             val header = "// from $name:\n"
             if (sb.length + header.length + sig.length + 1 > maxChars) break

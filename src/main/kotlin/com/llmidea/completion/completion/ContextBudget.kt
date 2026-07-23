@@ -63,4 +63,89 @@ object ContextBudget {
         val effSuffix = suffixWant.coerceAtMost((remaining1 - effPrefix).coerceAtLeast(0))
         return Triple(effCrossFile, effPrefix, effSuffix)
     }
+
+    /**
+     * 在总预算内分配 RAG / crossFile / prefix / suffix(Phase 1)。
+     *
+     * 优先级:RAG > crossFile > prefix > suffix。各级联扣除,总和 <= budget。
+     *
+     * @param ragWant       期望的 RAG 上下文字符数
+     * @param crossFileWant 期望的跨文件上下文字符数
+     * @param prefixWant    用户期望的 prefix 字符数
+     * @param suffixWant    用户期望的 suffix 字符数
+     * @param budget         [totalBudget] 的结果
+     * @return (effRag, effCrossFile, effPrefix, effSuffix),均 >= 0 且和 <= budget
+     */
+    fun allocateWithRagAndCrossFile(
+        ragWant: Int,
+        crossFileWant: Int,
+        prefixWant: Int,
+        suffixWant: Int,
+        budget: Int
+    ): BudgetAllocation {
+        require(ragWant >= 0 && crossFileWant >= 0 && prefixWant >= 0 && suffixWant >= 0 && budget >= 0)
+        if (budget == 0) return BudgetAllocation(0, 0, 0, 0)
+        val effRag = ragWant.coerceAtMost(budget)
+        val remaining1 = (budget - effRag).coerceAtLeast(0)
+        val effCrossFile = crossFileWant.coerceAtMost(remaining1)
+        val remaining2 = (remaining1 - effCrossFile).coerceAtLeast(0)
+        val effPrefix = prefixWant.coerceAtMost(remaining2)
+        val effSuffix = suffixWant.coerceAtMost((remaining2 - effPrefix).coerceAtLeast(0))
+        return BudgetAllocation(effRag, effCrossFile, effPrefix, effSuffix)
+    }
+
+    /**
+     * 在总预算内分配 RAG / Graph / cross-file / prefix / suffix。
+     * 未启用的上下文由调用方传入 0，避免为关闭的功能预留空间。
+     */
+    fun allocateWithOptionalContexts(
+        ragWant: Int,
+        graphWant: Int,
+        crossFileWant: Int,
+        prefixWant: Int,
+        suffixWant: Int,
+        budget: Int
+    ): OptionalContextBudgetAllocation {
+        require(
+            ragWant >= 0 && graphWant >= 0 && crossFileWant >= 0 &&
+                prefixWant >= 0 && suffixWant >= 0 && budget >= 0
+        )
+        if (budget == 0) return OptionalContextBudgetAllocation(0, 0, 0, 0, 0)
+
+        val effRag = ragWant.coerceAtMost(budget)
+        val remaining1 = budget - effRag
+        val effGraph = graphWant.coerceAtMost(remaining1)
+        val remaining2 = remaining1 - effGraph
+        val effCrossFile = crossFileWant.coerceAtMost(remaining2)
+        val remaining3 = remaining2 - effCrossFile
+        val effPrefix = prefixWant.coerceAtMost(remaining3)
+        val effSuffix = suffixWant.coerceAtMost(remaining3 - effPrefix)
+        return OptionalContextBudgetAllocation(effRag, effGraph, effCrossFile, effPrefix, effSuffix)
+    }
+}
+
+/**
+ * 四路预算分配结果(Phase 1:RAG + crossFile + prefix + suffix)。
+ */
+data class BudgetAllocation(
+    val rag: Int,
+    val crossFile: Int,
+    val prefix: Int,
+    val suffix: Int
+) {
+    init {
+        require(rag >= 0 && crossFile >= 0 && prefix >= 0 && suffix >= 0)
+    }
+}
+
+data class OptionalContextBudgetAllocation(
+    val rag: Int,
+    val graph: Int,
+    val crossFile: Int,
+    val prefix: Int,
+    val suffix: Int
+) {
+    init {
+        require(rag >= 0 && graph >= 0 && crossFile >= 0 && prefix >= 0 && suffix >= 0)
+    }
 }

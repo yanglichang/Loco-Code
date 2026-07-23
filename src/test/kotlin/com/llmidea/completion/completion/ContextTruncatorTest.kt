@@ -56,12 +56,11 @@ class ContextTruncatorTest {
 
     @Test
     fun `surrogate pair not split in prefix tail`() {
-        val emoji = "😀"
-        val s = "x".repeat(5) + "\n" + emoji + "y"
-        // 取末尾 2 个字符单元;低位代理项应回退到高位代理项起点,保留完整 emoji。
+        val s = "x".repeat(5) + "\n😀y"
+        // 截断点落在低位代理项时跳过整个 code point，不能返回孤立代理项或超预算。
         val out = ContextTruncator.takePrefixTail(s, 2).toString()
-        // 末尾两单元正好是 emoji,应完整保留(可能附带上一个换行/字符视对齐)
-        assertTrue(out.contains(emoji) || out == emoji.toString(), "out=$out")
+        assertEquals("y", out)
+        assertTrue(out.length <= 2)
     }
 
     @Test

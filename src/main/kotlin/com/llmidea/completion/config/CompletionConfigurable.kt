@@ -18,6 +18,7 @@ import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.JPasswordField
+import javax.swing.JOptionPane
 
 /**
  * Settings → Tools → LLM Idea Completion 配置页。
@@ -58,6 +59,22 @@ class CompletionConfigurable : Configurable {
     private lateinit var apiKeyField: JPasswordField
     private lateinit var apiBaseUrlField: JBTextField
     private lateinit var apiModelField: JBTextField
+    // Phase 1:RAG / Code Graph 配置。
+    private lateinit var ragEnabledCheck: JBCheckBox
+    private lateinit var ragMaxCharsField: JBTextField
+    private lateinit var graphEnabledCheck: JBCheckBox
+    private lateinit var graphMaxCharsField: JBTextField
+    private lateinit var embeddingModelField: JBTextField
+    private lateinit var autoIndexCheck: JBCheckBox
+    private lateinit var reindexButton: JButton
+    // Phase 1:Embedding server 配置。
+    private lateinit var embeddingPortField: JBTextField
+    private lateinit var autoStartEmbeddingCheck: JBCheckBox
+    // Phase 2:多候选 + Ranker 配置。
+    private lateinit var multiCandidateCheck: JBCheckBox
+    private lateinit var numCandidatesField: JBTextField
+    private lateinit var rankerCheck: JBCheckBox
+    private lateinit var rankerByLogprobsCheck: JBCheckBox
 
     override fun getDisplayName(): String = "LLM 补全"
 
@@ -134,6 +151,43 @@ class CompletionConfigurable : Configurable {
         apiBaseUrlField = JBTextField(settings.apiBaseUrl)
         apiModelField = JBTextField(settings.apiModel)
 
+        // Phase 1:RAG / Code Graph 配置。
+        ragEnabledCheck = JBCheckBox(
+            "启用 RAG 代码索引(检索相关代码片段插入 prompt;需本地 llama.cpp embedding 模型)",
+            settings.ragEnabled
+        )
+        ragMaxCharsField = JBTextField(settings.ragMaxChars.toString(), 6)
+        graphEnabledCheck = JBCheckBox(
+            "启用 Code Graph 代码知识图谱(AST 符号调用图;原生库未就绪时走正则退化)",
+            settings.graphEnabled
+        )
+        graphMaxCharsField = JBTextField(settings.graphMaxChars.toString(), 6)
+        embeddingModelField = JBTextField(settings.embeddingModel, 20)
+        autoIndexCheck = JBCheckBox("项目打开时自动索引(后台遍历源文件生成 embedding)", settings.autoIndex)
+        reindexButton = JButton("重建索引").apply {
+            addActionListener { runReindex() }
+        }
+        embeddingPortField = JBTextField(settings.embeddingPort.toString(), 6)
+        autoStartEmbeddingCheck = JBCheckBox(
+            "自动启动内置 embedding server(插件内置 bge-small 模型,需系统 PATH 中有 llama-server)",
+            settings.autoStartEmbedding
+        )
+
+        // Phase 2:多候选 + Ranker 配置。
+        multiCandidateCheck = JBCheckBox(
+            "启用多候选生成(每次补全生成 N 个候选,排序后取最优;自动关闭流式)",
+            settings.multiCandidateEnabled
+        )
+        numCandidatesField = JBTextField(settings.numCandidates.toString(), 4)
+        rankerCheck = JBCheckBox(
+            "启用 Ranker 排序(对多候选用主模型 logprobs 或启发式评分排序)",
+            settings.rankerEnabled
+        )
+        rankerByLogprobsCheck = JBCheckBox(
+            "用 logprobs 评分(关闭则用启发式:suffix 重叠 + 长度 + 退化检测)",
+            settings.rankerByLogprobs
+        )
+
         val panel: JPanel = FormBuilder.createFormBuilder()
             .addComponent(enabledCheck)
             .addComponent(JBLabel("补全后端"))
@@ -173,6 +227,22 @@ class CompletionConfigurable : Configurable {
             .addComponent(JBLabel("跨文件上下文(非本地 Server 会发送相关代码到服务端)"))
             .addLabeledComponent("跨文件模式", crossFileContextCombo)
             .addLabeledComponent("跨文件最大字符数", crossFileMaxCharsField, true)
+            .addComponent(JBLabel("代码 RAG 索引(Phase 1)"))
+            .addComponent(ragEnabledCheck)
+            .addLabeledComponent("RAG 最大字符数", ragMaxCharsField, true)
+            .addLabeledComponent("Embedding 模型名", embeddingModelField, true)
+            .addComponent(autoStartEmbeddingCheck)
+            .addLabeledComponent("Embedding 端口", embeddingPortField, true)
+            .addComponent(autoIndexCheck)
+            .addLabeledComponent("", reindexButton)
+            .addComponent(JBLabel("代码知识图谱(Phase 1)"))
+            .addComponent(graphEnabledCheck)
+            .addLabeledComponent("Graph 最大字符数", graphMaxCharsField, true)
+            .addComponent(JBLabel("多候选 + Ranker(Phase 2)"))
+            .addComponent(multiCandidateCheck)
+            .addLabeledComponent("候选数量(2-5)", numCandidatesField, true)
+            .addComponent(rankerCheck)
+            .addComponent(rankerByLogprobsCheck)
             .panel
 
         // 用 JScrollPane 包裹,让 Settings 对话框自动提供垂直滚动条。
@@ -209,27 +279,50 @@ class CompletionConfigurable : Configurable {
                 backend = backendCombo.selectedItem as String,
                 apiKey = String(apiKeyField.password),
                 apiBaseUrl = apiBaseUrlField.text,
-                apiModel = apiModelField.text
+                apiModel = apiModelField.text,
+                ragEnabled = ragEnabledCheck.isSelected,
+                ragMaxChars = ragMaxCharsField.text,
+                graphEnabled = graphEnabledCheck.isSelected,
+                graphMaxChars = graphMaxCharsField.text,
+                embeddingModel = embeddingModelField.text,
+                autoIndex = autoIndexCheck.isSelected,
+                embeddingPort = embeddingPortField.text,
+                autoStartEmbedding = autoStartEmbeddingCheck.isSelected,
+                multiCandidateEnabled = multiCandidateCheck.isSelected,
+                numCandidates = numCandidatesField.text,
+                rankerEnabled = rankerCheck.isSelected,
+                rankerByLogprobs = rankerByLogprobsCheck.isSelected
             )
         } catch (e: com.intellij.openapi.options.ConfigurationException) {
             testStatusLabel.text = "配置非法:${e.message}"
             return
         }
 
+        val testedUrl = if (validated.backend == CompletionSettings.DEEPSEEK_API_BACKEND) {
+            validated.apiBaseUrl
+        } else {
+            validated.serverUrl
+        }
         testConnectionButton.isEnabled = false
-        testStatusLabel.text = "正在测试连接 ${validated.serverUrl} …"
+        testStatusLabel.text = "正在测试连接 $testedUrl …"
 
         val service = LlamaConnectionService.instance
-        // 配置变更应解除熔断并重新探活。
-        service.resetCircuit()
 
-        object : Task.Backgroundable(null, "测试 llama.cpp 连接", true) {
+        object : Task.Backgroundable(null, "测试 LLM 连接", true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
-                indicator.text = "正在连接 ${validated.serverUrl}"
-                val status = runBlocking { service.probe() }
+                indicator.text = "正在连接 $testedUrl"
+                val status = runBlocking {
+                    service.probe(
+                        backend = validated.backend,
+                        serverUrl = validated.serverUrl,
+                        apiKey = validated.apiKey,
+                        apiBaseUrl = validated.apiBaseUrl,
+                        updateStatus = false
+                    )
+                }
                 val label = when (status.state) {
-                    com.llmidea.completion.conn.ConnectionState.READY -> "已连接:${validated.serverUrl}"
+                    com.llmidea.completion.conn.ConnectionState.READY -> "已连接:$testedUrl"
                     com.llmidea.completion.conn.ConnectionState.OFFLINE ->
                         "无法连接:${status.lastReason}(服务器是否启动?)"
                     com.llmidea.completion.conn.ConnectionState.ERROR ->
@@ -239,6 +332,62 @@ class CompletionConfigurable : Configurable {
                 com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater {
                     testStatusLabel.text = label
                     testConnectionButton.isEnabled = true
+                }
+            }
+        }.queue()
+    }
+
+    /**
+     * 重建 RAG 索引:后台遍历项目源文件,生成 embedding 存入 SQLite。
+     * 按钮触发,可取消,带进度指示。
+     */
+    private fun runReindex() {
+        // 获取用户实际打开的项目(非 defaultProject,后者无真实源文件)
+        val openProjects = com.intellij.openapi.project.ProjectManager.getInstance().openProjects
+        if (openProjects.isEmpty()) {
+            testStatusLabel.text = "没有打开的项目,无法索引"
+            return
+        }
+        val project = if (openProjects.size == 1) {
+            openProjects[0]
+        } else {
+            val choices = openProjects.map { "${it.name}  (${it.basePath ?: it.locationHash})" }
+            val selected = JOptionPane.showInputDialog(
+                null,
+                "选择要重建索引的项目",
+                "重建 RAG 代码索引",
+                JOptionPane.QUESTION_MESSAGE,
+                null,
+                choices.toTypedArray(),
+                choices.first()
+            ) as? String ?: return
+            openProjects[choices.indexOf(selected)]
+        }
+        val embeddingClient = com.llmidea.completion.rag.EmbeddingClient()
+        val store = com.llmidea.completion.rag.EmbeddingStore.getInstance(project)
+
+        reindexButton.isEnabled = false
+        testStatusLabel.text = "正在索引 ${project.name} ..."
+        var indexed = false
+        object : Task.Backgroundable(project, "重建 RAG 代码索引", true) {
+            override fun run(indicator: ProgressIndicator) {
+                indicator.isIndeterminate = false
+                if (!LlamaConnectionService.instance.ensureEmbeddingServer()) return
+                indexed = kotlinx.coroutines.runBlocking {
+                    com.llmidea.completion.rag.CodeIndexer.indexProject(
+                        project, indicator, embeddingClient, store
+                    )
+                }
+            }
+
+            override fun onFinished() {
+                com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater {
+                    reindexButton.isEnabled = true
+                    testStatusLabel.text = if (indexed) {
+                        "索引完成 (${project.name})"
+                    } else {
+                        "索引未执行:embedding 服务不可用或任务已取消"
+                    }
                 }
             }
         }.queue()
@@ -286,7 +435,19 @@ class CompletionConfigurable : Configurable {
                 backendCombo.selectedItem != settings.backend ||
                 String(apiKeyField.password) != (ApiKeyStore.instance.load() ?: "") ||
                 apiBaseUrlField.text.trim() != settings.apiBaseUrl ||
-                apiModelField.text.trim() != settings.apiModel
+                apiModelField.text.trim() != settings.apiModel ||
+                ragEnabledCheck.isSelected != settings.ragEnabled ||
+                ragMaxCharsField.text.toIntOrNull() != settings.ragMaxChars ||
+                graphEnabledCheck.isSelected != settings.graphEnabled ||
+                graphMaxCharsField.text.toIntOrNull() != settings.graphMaxChars ||
+                embeddingModelField.text.trim() != settings.embeddingModel ||
+                autoIndexCheck.isSelected != settings.autoIndex ||
+                embeddingPortField.text.toIntOrNull() != settings.embeddingPort ||
+                autoStartEmbeddingCheck.isSelected != settings.autoStartEmbedding ||
+                multiCandidateCheck.isSelected != settings.multiCandidateEnabled ||
+                numCandidatesField.text.toIntOrNull() != settings.numCandidates ||
+                rankerCheck.isSelected != settings.rankerEnabled ||
+                rankerByLogprobsCheck.isSelected != settings.rankerByLogprobs
     }
 
     override fun apply() {
@@ -310,8 +471,24 @@ class CompletionConfigurable : Configurable {
             backend = backendCombo.selectedItem as String,
             apiKey = String(apiKeyField.password),
             apiBaseUrl = apiBaseUrlField.text,
-            apiModel = apiModelField.text
+            apiModel = apiModelField.text,
+            ragEnabled = ragEnabledCheck.isSelected,
+            ragMaxChars = ragMaxCharsField.text,
+            graphEnabled = graphEnabledCheck.isSelected,
+            graphMaxChars = graphMaxCharsField.text,
+            embeddingModel = embeddingModelField.text,
+            autoIndex = autoIndexCheck.isSelected,
+            embeddingPort = embeddingPortField.text,
+            autoStartEmbedding = autoStartEmbeddingCheck.isSelected,
+            multiCandidateEnabled = multiCandidateCheck.isSelected,
+            numCandidates = numCandidatesField.text,
+            rankerEnabled = rankerCheck.isSelected,
+            rankerByLogprobs = rankerByLogprobsCheck.isSelected
         )
+
+        // PasswordSafe 写入可能失败，必须在修改普通设置前完成。
+        ApiKeyStore.instance.save(validated.apiKey)
+        val previousEmbeddingPort = settings.embeddingPort
 
         // modelAlias / modelVariant 仅用于显示,trim 后直接写回。
         settings.modelAlias = modelAliasField.text.trim()
@@ -343,7 +520,27 @@ class CompletionConfigurable : Configurable {
         settings.backend = validated.backend
         settings.apiBaseUrl = validated.apiBaseUrl
         settings.apiModel = validated.apiModel
-        ApiKeyStore.instance.save(validated.apiKey)
+
+        // Phase 1:RAG / Graph 配置。
+        settings.ragEnabled = validated.ragEnabled
+        settings.ragMaxChars = validated.ragMaxChars
+        settings.graphEnabled = validated.graphEnabled
+        settings.graphMaxChars = validated.graphMaxChars
+        settings.embeddingModel = validated.embeddingModel
+        settings.autoIndex = validated.autoIndex
+        settings.embeddingPort = validated.embeddingPort
+        settings.autoStartEmbedding = validated.autoStartEmbedding
+        if (previousEmbeddingPort != validated.embeddingPort) {
+            com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread {
+                com.llmidea.completion.rag.EmbeddingServerRunner.instance.stop()
+            }
+        }
+
+        // Phase 2:多候选 + Ranker 配置。
+        settings.multiCandidateEnabled = validated.multiCandidateEnabled
+        settings.numCandidates = validated.numCandidates
+        settings.rankerEnabled = validated.rankerEnabled
+        settings.rankerByLogprobs = validated.rankerByLogprobs
 
         // 配置变更(Server URL 等)后,旧连接状态与熔断可能已失效:重置并在后台重试探活。
         val service = LlamaConnectionService.instance
@@ -382,5 +579,17 @@ class CompletionConfigurable : Configurable {
         apiKeyField.text = ApiKeyStore.instance.load() ?: ""
         apiBaseUrlField.text = settings.apiBaseUrl
         apiModelField.text = settings.apiModel
+        ragEnabledCheck.isSelected = settings.ragEnabled
+        ragMaxCharsField.text = settings.ragMaxChars.toString()
+        graphEnabledCheck.isSelected = settings.graphEnabled
+        graphMaxCharsField.text = settings.graphMaxChars.toString()
+        embeddingModelField.text = settings.embeddingModel
+        autoIndexCheck.isSelected = settings.autoIndex
+        embeddingPortField.text = settings.embeddingPort.toString()
+        autoStartEmbeddingCheck.isSelected = settings.autoStartEmbedding
+        multiCandidateCheck.isSelected = settings.multiCandidateEnabled
+        numCandidatesField.text = settings.numCandidates.toString()
+        rankerCheck.isSelected = settings.rankerEnabled
+        rankerByLogprobsCheck.isSelected = settings.rankerByLogprobs
     }
 }

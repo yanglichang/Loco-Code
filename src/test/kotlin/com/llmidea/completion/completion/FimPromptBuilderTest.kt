@@ -213,4 +213,65 @@ class FimPromptBuilderTest {
             allowMetadataOnly = true
         ))
     }
+
+    // ===== Phase 1:RAG / Graph 上下文 =====
+
+    @Test
+    fun `ragContext inserted after metadata before crossFile and prefix`() {
+        val prompt = FimPromptBuilder.build(
+            "val x = 1", "", 100, 100,
+            metadata = "# Main.kt (kotlin)",
+            ragContext = "// related code:\nfun foo()",
+            crossFileContext = "// imports:\nimport os"
+        )!!
+        // 顺序:metadata → rag → crossFile → prefix
+        assertTrue(prompt.contains("<|fim_prefix|># Main.kt (kotlin)\n// related code:\nfun foo()\n// imports:\nimport os\nval x = 1<|fim_suffix|>"))
+    }
+
+    @Test
+    fun `graphContext inserted after rag before crossFile`() {
+        val prompt = FimPromptBuilder.build(
+            "val x = 1", "", 100, 100,
+            ragContext = "// related code:\nfun foo()",
+            graphContext = "// symbol graph:\nPlayer.attack"
+        )!!
+        // 顺序:rag → graph → prefix
+        assertTrue(prompt.contains("<|fim_prefix|>// related code:\nfun foo()\n// symbol graph:\nPlayer.attack\nval x = 1<|fim_suffix|>"))
+    }
+
+    @Test
+    fun `blank ragContext treated as no rag`() {
+        val p1 = FimPromptBuilder.build("val x", "", 100, 100, ragContext = "   ")!!
+        val p2 = FimPromptBuilder.build("val x", "", 100, 100)!!
+        assertEquals(p2, p1)
+    }
+
+    @Test
+    fun `blank graphContext treated as no graph`() {
+        val p1 = FimPromptBuilder.build("val x", "", 100, 100, graphContext = "   ")!!
+        val p2 = FimPromptBuilder.build("val x", "", 100, 100)!!
+        assertEquals(p2, p1)
+    }
+
+    @Test
+    fun `ragContext without metadata inserted before prefix`() {
+        val prompt = FimPromptBuilder.build(
+            "val x = 1", "", 100, 100,
+            ragContext = "// related code:\nfun foo()"
+        )!!
+        assertTrue(prompt.contains("<|fim_prefix|>// related code:\nfun foo()\nval x = 1<|fim_suffix|>"))
+    }
+
+    @Test
+    fun `all contexts together correct order`() {
+        val prompt = FimPromptBuilder.build(
+            "prefix", "suffix", 100, 100,
+            metadata = "# meta",
+            ragContext = "// rag",
+            graphContext = "// graph",
+            crossFileContext = "// cross"
+        )!!
+        // 顺序:metadata → rag → graph → cross → prefix
+        assertTrue(prompt.contains("<|fim_prefix|># meta\n// rag\n// graph\n// cross\nprefix<|fim_suffix|>"))
+    }
 }

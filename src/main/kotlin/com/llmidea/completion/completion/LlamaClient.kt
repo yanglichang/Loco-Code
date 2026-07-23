@@ -10,6 +10,10 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -68,7 +72,9 @@ class LlamaClient(
             top_k = 40,
             stream = false,
             stop = params.stopTokens,
-            cache_prompt = params.cachePrompt
+            cache_prompt = params.cachePrompt,
+            seed = params.seed,
+            n_probs = params.nProbs
         )
         val body = gson.toJson(req)
 
@@ -108,7 +114,7 @@ class LlamaClient(
         }
 
         if (resp.statusCode() != 200) {
-            log.warn("llama /completion HTTP ${resp.statusCode()}: ${resp.body().take(200)}")
+            log.warn("llama /completion HTTP ${resp.statusCode()}")
             return LlamaResponse.HttpError(resp.statusCode(), resp.body())
         }
 
@@ -151,7 +157,9 @@ class LlamaClient(
             top_k = 40,
             stream = true,
             stop = params.stopTokens,
-            cache_prompt = params.cachePrompt
+            cache_prompt = params.cachePrompt,
+            seed = params.seed,
+            n_probs = params.nProbs
         )
         val body = gson.toJson(req)
 
@@ -196,11 +204,21 @@ class LlamaClient(
 
         if (resp.statusCode() != 200) {
             log.warn("llama /completion (stream) HTTP ${resp.statusCode()}")
+            resp.body().close()
             emit(StreamingEvent.HttpError(resp.statusCode()))
             return@flow
         }
 
         val lineStream: Stream<String> = resp.body()
+        val cancellationCloser = CoroutineScope(currentCoroutineContext()).launch(
+            start = CoroutineStart.UNDISPATCHED
+        ) {
+            try {
+                awaitCancellation()
+            } finally {
+                lineStream.close()
+            }
+        }
         try {
             for (line in lineStream) {
                 // 行间做协作式取消检查(若上一行处理完后协程已被取消)
@@ -232,11 +250,16 @@ class LlamaClient(
             emit(StreamingEvent.Done)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
+        } catch (e: java.io.UncheckedIOException) {
+            currentCoroutineContext().ensureActive()
+            log.warn("llama /completion (stream) read failed: ${e.message}")
+            emit(StreamingEvent.ConnectError("stream read: ${e.message}"))
         } catch (e: java.io.IOException) {
             // 流读中途断开:可能是 server 关闭或网络异常
             log.warn("llama /completion (stream) read failed: ${e.message}")
             emit(StreamingEvent.ConnectError("stream read: ${e.message}"))
         } finally {
+            cancellationCloser.cancel()
             lineStream.close()
         }
     }.flowOn(Dispatchers.IO)
@@ -244,9 +267,8 @@ class LlamaClient(
     /**
      * 探活:GET /health。true 表示服务器可达且健康。
      */
-    suspend fun ping(): Boolean {
-        val settings = CompletionSettings.instance
-        val url = settings.serverUrl.trimEnd('/') + "/health"
+    suspend fun ping(serverUrl: String = CompletionSettings.instance.serverUrl): Boolean {
+        val url = serverUrl.trimEnd('/') + "/health"
         val httpReq = try {
             HttpRequest.newBuilder()
                 .uri(URI.create(url))
@@ -299,13 +321,25 @@ class LlamaClient(
         val top_p: Double = 0.9,
         val stream: Boolean,
         val stop: List<String>,
-        val cache_prompt: Boolean = false
+        val cache_prompt: Boolean = false,
+        /** 采样种子(Phase 2 多候选):非 null 时发送给 server,固定随机采样。 */
+        val seed: Long? = null,
+        /** 返回每个生成 token 的前 N 个候选概率(Phase 2 logprobs 评分):0=不返回。 */
+        val n_probs: Int = 0
     )
 
     data class CompletionResponse(
         val content: String? = null,
         val tokens_predicted: Int = 0,
-        val tokens_evaluated: Int = 0
+        val tokens_evaluated: Int = 0,
+        /** 每个生成 token 的候选概率列表(Phase 2:n_probs>0 时返回)。 */
+        val completion_probabilities: List<List<TokenProb>>? = null
+    )
+
+    /** llama.cpp /completion 返回的单个 token 的概率条目。 */
+    data class TokenProb(
+        val tok_str: String? = null,
+        val prob: Double = 0.0
     )
 
     /** llama.cpp 流式响应中的单个 SSE data 块。 */
@@ -325,17 +359,26 @@ data class CompletionCallParams(
     /**
      * 停止序列(第四阶段):
      *  - `SINGLE_LINE` 模式传 `["\n"]`;
-     *  - `MULTI_LINE` 模式传 `["\n\n"]`。
-     * 默认 `["\n\n"]` 与历史行为一致,便于直接构造 params 的旧调用。
+     *  - `MULTI_LINE` 模式传空列表,依赖 FIM 自然结束和 maxNewLines 限制。
      */
-    val stopTokens: List<String> = listOf("\n\n"),
+    val stopTokens: List<String> = emptyList(),
     /**
      * 是否启用 llama.cpp prompt 缓存(第四阶段)。
      * 开启后在请求中发送 `cache_prompt: true`,server 复用上一次
      * prompt 前缀的 KV cache,只算新增 token,降低连续相似请求延迟。
      * 默认 `false`:多文件共享 server 时命中率低。
      */
-    val cachePrompt: Boolean = false
+    val cachePrompt: Boolean = false,
+    /**
+     * 采样种子(Phase 2 多候选):非 null 时发送给 llama.cpp server,
+     * 用于多候选并行请求中固定不同的采样路径。默认 null(不发送)。
+     */
+    val seed: Long? = null,
+    /**
+     * 返回每个生成 token 的前 N 个候选概率(Phase 2 logprobs 评分)。
+     * 0=不请求(默认);>0 时 llama.cpp 在响应中附带 `completion_probabilities`。
+     */
+    val nProbs: Int = 0
 )
 
 /**

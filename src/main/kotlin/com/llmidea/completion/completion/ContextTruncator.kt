@@ -66,10 +66,10 @@ object ContextTruncator {
         return -1
     }
 
-    /** 如果 start 落在低位代理项上,回退一格使其位于高位代理项起点。 */
+    /** 如果 start 落在低位代理项上,跳过整个 code point，避免超过字符上限。 */
     private fun avoidLowSurrogate(s: CharSequence, start: Int): Int {
         if (start <= 0 || start >= s.length) return start
-        if (Character.isLowSurrogate(s[start])) return start - 1
+        if (Character.isLowSurrogate(s[start])) return start + 1
         return start
     }
 

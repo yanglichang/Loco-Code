@@ -11,10 +11,11 @@ import kotlin.test.assertTrue
 class CompletionSanitizerTest {
 
     @Test
-    fun `fim special tokens stripped`() {
+    fun `fim special token terminates output`() {
         val raw = "<|fim_prefix|>foo<|fim_middle|>bar<|fim_suffix|>"
         val out = CompletionSanitizer.sanitize(raw)
-        assertEquals("foobar", out)
+        assertEquals("", out)
+        assertEquals("return x;", CompletionSanitizer.sanitize("return x;<|fim_suffix|>prompt echo"))
     }
 
     @Test
@@ -149,8 +150,8 @@ class CompletionSanitizerTest {
 
     @Test
     fun `incrementalClean strips special tokens`() {
-        assertEquals("foo", CompletionSanitizer.incrementalClean("<|fim_prefix|>foo"))
-        assertEquals("foobar", CompletionSanitizer.incrementalClean("foo<|fim_middle|>bar"))
+        assertEquals("", CompletionSanitizer.incrementalClean("<|fim_prefix|>foo"))
+        assertEquals("foo", CompletionSanitizer.incrementalClean("foo<|fim_middle|>bar"))
     }
 
     @Test
@@ -191,7 +192,7 @@ class CompletionSanitizerTest {
     fun `incrementalClean holds partial special token until complete`() {
         // 跨 chunk:先到 "<|fim_" 时暂不展示,完整标记到达后一起清掉
         assertEquals("", CompletionSanitizer.incrementalClean("<|fim_"))
-        assertEquals("foo", CompletionSanitizer.incrementalClean("<|fim_prefix|>foo"))
+        assertEquals("", CompletionSanitizer.incrementalClean("<|fim_prefix|>foo"))
     }
 
     @Test
@@ -228,6 +229,6 @@ class CompletionSanitizerTest {
             emitted += delta.orEmpty()
         }
 
-        assertEquals("foobar", emitted)
+        assertEquals("foo", emitted)
     }
 }

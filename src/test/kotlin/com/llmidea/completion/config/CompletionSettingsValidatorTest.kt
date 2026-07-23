@@ -3,6 +3,7 @@ package com.llmidea.completion.config
 import com.intellij.openapi.options.ConfigurationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
@@ -14,7 +15,10 @@ class CompletionSettingsValidatorTest {
     private val valid = listOf(
         "http://127.0.0.1:8080", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
         "MULTI_LINE", "64", "NONE", "2000", "", "",
-        "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash"
+        "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+        "false", "2000", "false", "1000", "bge-small", "false",
+        "8089", "true",
+        "false", "3", "false", "true"
     )
 
     private fun validate(vararg args: String) =
@@ -26,7 +30,20 @@ class CompletionSettingsValidatorTest {
             if (args.size > 15) args[15] else "LLAMA_CPP",
             if (args.size > 16) args[16] else "",
             if (args.size > 17) args[17] else "https://api.deepseek.com",
-            if (args.size > 18) args[18] else "deepseek-v4-flash"
+            if (args.size > 18) args[18] else "deepseek-v4-flash",
+            if (args.size > 19) args[19].toBoolean() else false,
+            if (args.size > 20) args[20] else "2000",
+            if (args.size > 21) args[21].toBoolean() else false,
+            if (args.size > 22) args[22] else "1000",
+            if (args.size > 23) args[23] else "bge-small",
+            if (args.size > 24) args[24].toBoolean() else false,
+            if (args.size > 25) args[25] else "8089",
+            if (args.size > 26) args[26].toBoolean() else true,
+            // Phase 2:多候选 + Ranker
+            if (args.size > 27) args[27].toBoolean() else false,
+            if (args.size > 28) args[28] else "3",
+            if (args.size > 29) args[29].toBoolean() else false,
+            if (args.size > 30) args[30].toBoolean() else true
         )
 
     @Test
@@ -369,5 +386,205 @@ class CompletionSettingsValidatorTest {
             "MULTI_LINE", "64", "NONE", "2000", "", "/home/user/stop.sh")
         assertEquals("", r.startScriptPath)
         assertEquals("/home/user/stop.sh", r.stopScriptPath)
+    }
+
+    // ===== Phase 1:RAG / Graph 校验 =====
+
+    @Test
+    fun `rag enabled with valid max chars accepted`() {
+        val r = validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+            "MULTI_LINE", "64", "NONE", "2000", "", "",
+            "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+            "true", "3000", "false", "500", "bge-small", "true")
+        assertTrue(r.ragEnabled)
+        assertEquals(3000, r.ragMaxChars)
+        assertTrue(r.autoIndex)
+    }
+
+    @Test
+    fun `rag max chars non-integer rejected`() {
+        val e = assertFailsWith<ConfigurationException> {
+            validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+                "MULTI_LINE", "64", "NONE", "2000", "", "",
+                "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+                "true", "abc", "false", "1000", "bge-small", "false")
+        }
+        assertTrue(e.message!!.contains("RAG max chars"))
+    }
+
+    @Test
+    fun `rag max chars negative rejected`() {
+        val e = assertFailsWith<ConfigurationException> {
+            validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+                "MULTI_LINE", "64", "NONE", "2000", "", "",
+                "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+                "true", "-1", "false", "1000", "bge-small", "false")
+        }
+        assertTrue(e.message!!.contains("RAG max chars"))
+    }
+
+    @Test
+    fun `rag max chars above maximum rejected`() {
+        val e = assertFailsWith<ConfigurationException> {
+            validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+                "MULTI_LINE", "64", "NONE", "2000", "", "",
+                "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+                "true", "10001", "false", "1000", "bge-small", "false")
+        }
+        assertTrue(e.message!!.contains("RAG max chars"))
+    }
+
+    @Test
+    fun `graph max chars non-integer rejected`() {
+        val e = assertFailsWith<ConfigurationException> {
+            validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+                "MULTI_LINE", "64", "NONE", "2000", "", "",
+                "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+                "false", "2000", "true", "xyz", "bge-small", "false")
+        }
+        assertTrue(e.message!!.contains("Graph max chars"))
+    }
+
+    @Test
+    fun `graph max chars negative rejected`() {
+        val e = assertFailsWith<ConfigurationException> {
+            validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+                "MULTI_LINE", "64", "NONE", "2000", "", "",
+                "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+                "false", "2000", "true", "-5", "bge-small", "false")
+        }
+        assertTrue(e.message!!.contains("Graph max chars"))
+    }
+
+    @Test
+    fun `embedding model trimmed`() {
+        val r = validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+            "MULTI_LINE", "64", "NONE", "2000", "", "",
+            "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+            "false", "2000", "false", "1000", "  bge-large  ", "false")
+        assertEquals("bge-large", r.embeddingModel)
+    }
+
+    // ===== Phase 1:embedding server 端口校验 =====
+
+    @Test
+    fun `embedding port non-integer rejected`() {
+        val e = assertFailsWith<ConfigurationException> {
+            validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+                "MULTI_LINE", "64", "NONE", "2000", "", "",
+                "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+                "false", "2000", "false", "1000", "bge-small", "false",
+                "abc", "true")
+        }
+        assertTrue(e.message!!.contains("Embedding 端口"))
+    }
+
+    @Test
+    fun `embedding port below minimum rejected`() {
+        val e = assertFailsWith<ConfigurationException> {
+            validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+                "MULTI_LINE", "64", "NONE", "2000", "", "",
+                "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+                "false", "2000", "false", "1000", "bge-small", "false",
+                "80", "true")
+        }
+        assertTrue(e.message!!.contains("Embedding 端口"))
+    }
+
+    @Test
+    fun `embedding port valid accepted`() {
+        val r = validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+            "MULTI_LINE", "64", "NONE", "2000", "", "",
+            "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+            "false", "2000", "false", "1000", "bge-small", "false",
+            "8089", "true")
+        assertEquals(8089, r.embeddingPort)
+        assertTrue(r.autoStartEmbedding)
+    }
+
+    // ===== Phase 2:多候选 + Ranker 校验 =====
+
+    @Test
+    fun `multi candidate enabled with valid count accepted`() {
+        val r = validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+            "MULTI_LINE", "64", "NONE", "2000", "", "",
+            "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+            "false", "2000", "false", "1000", "bge-small", "false",
+            "8089", "true",
+            "true", "3", "true", "true")
+        assertTrue(r.multiCandidateEnabled)
+        assertEquals(3, r.numCandidates)
+        assertTrue(r.rankerEnabled)
+        assertTrue(r.rankerByLogprobs)
+    }
+
+    @Test
+    fun `multi candidate disabled by default accepted`() {
+        val r = validate(*valid.toTypedArray())
+        assertFalse(r.multiCandidateEnabled)
+        assertEquals(3, r.numCandidates)
+        assertFalse(r.rankerEnabled)
+        assertTrue(r.rankerByLogprobs)
+    }
+
+    @Test
+    fun `num candidates non-integer rejected`() {
+        val e = assertFailsWith<ConfigurationException> {
+            validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+                "MULTI_LINE", "64", "NONE", "2000", "", "",
+                "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+                "false", "2000", "false", "1000", "bge-small", "false",
+                "8089", "true",
+                "true", "abc", "false", "true")
+        }
+        assertTrue(e.message!!.contains("候选数量"))
+    }
+
+    @Test
+    fun `num candidates below minimum rejected`() {
+        val e = assertFailsWith<ConfigurationException> {
+            validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+                "MULTI_LINE", "64", "NONE", "2000", "", "",
+                "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+                "false", "2000", "false", "1000", "bge-small", "false",
+                "8089", "true",
+                "true", "1", "false", "true")
+        }
+        assertTrue(e.message!!.contains("候选数量"))
+    }
+
+    @Test
+    fun `num candidates above maximum rejected`() {
+        val e = assertFailsWith<ConfigurationException> {
+            validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+                "MULTI_LINE", "64", "NONE", "2000", "", "",
+                "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+                "false", "2000", "false", "1000", "bge-small", "false",
+                "8089", "true",
+                "true", "6", "false", "true")
+        }
+        assertTrue(e.message!!.contains("候选数量"))
+    }
+
+    @Test
+    fun `num candidates at minimum boundary accepted`() {
+        val r = validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+            "MULTI_LINE", "64", "NONE", "2000", "", "",
+            "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+            "false", "2000", "false", "1000", "bge-small", "false",
+            "8089", "true",
+            "true", "2", "false", "false")
+        assertEquals(2, r.numCandidates)
+    }
+
+    @Test
+    fun `num candidates at maximum boundary accepted`() {
+        val r = validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+            "MULTI_LINE", "64", "NONE", "2000", "", "",
+            "LLAMA_CPP", "", "https://api.deepseek.com", "deepseek-v4-flash",
+            "false", "2000", "false", "1000", "bge-small", "false",
+            "8089", "true",
+            "true", "5", "false", "false")
+        assertEquals(5, r.numCandidates)
     }
 }

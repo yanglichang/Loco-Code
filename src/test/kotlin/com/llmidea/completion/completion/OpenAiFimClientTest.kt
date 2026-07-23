@@ -169,4 +169,73 @@ class OpenAiFimClientTest {
     fun `ping returns false on unreachable server`() = runBlocking {
         assertFalse(client().ping(TEST_KEY, "http://127.0.0.1:1"))
     }
+
+    // ===== Phase 2:completeMulti 多候选测试 =====
+
+    @Test
+    fun `completeMulti returns multiple candidates`() = runBlocking {
+        val url = startServer(ok("""{"choices":[{"text":"val a = 1"},{"text":"val b = 2"},{"text":"val c = 3"}]}"""))
+        val results = client().completeMulti(
+            "prefix", "suffix", params(url), TEST_KEY, url, TEST_MODEL, 3
+        )
+        assertEquals(3, results.size)
+        assertEquals("val a = 1", assertIs<LlamaResponse.Ok>(results[0]).content)
+        assertEquals("val b = 2", assertIs<LlamaResponse.Ok>(results[1]).content)
+        assertEquals("val c = 3", assertIs<LlamaResponse.Ok>(results[2]).content)
+    }
+
+    @Test
+    fun `completeMulti filters out blank candidates`() = runBlocking {
+        val url = startServer(ok("""{"choices":[{"text":"val x = 1"},{"text":"   "},{"text":"val y = 2"}]}"""))
+        val results = client().completeMulti(
+            "prefix", "suffix", params(url), TEST_KEY, url, TEST_MODEL, 3
+        )
+        assertEquals(2, results.size)
+        assertEquals("val x = 1", assertIs<LlamaResponse.Ok>(results[0]).content)
+        assertEquals("val y = 2", assertIs<LlamaResponse.Ok>(results[1]).content)
+    }
+
+    @Test
+    fun `completeMulti empty choices preserves Empty response`() = runBlocking {
+        val url = startServer(ok("""{"choices":[]}"""))
+        val results = client().completeMulti(
+            "prefix", "suffix", params(url), TEST_KEY, url, TEST_MODEL, 3
+        )
+        assertEquals(1, results.size)
+        assertIs<LlamaResponse.Empty>(results.single())
+    }
+
+    @Test
+    fun `completeMulti HTTP error preserves status`() = runBlocking {
+        val url = startServer(status(500, "boom"))
+        val results = client().completeMulti(
+            "prefix", "suffix", params(url), TEST_KEY, url, TEST_MODEL, 3
+        )
+        val error = assertIs<LlamaResponse.HttpError>(results.single())
+        assertEquals(500, error.code)
+    }
+
+    @Test
+    fun `completeMulti unreachable server preserves connection error`() = runBlocking {
+        val results = client().completeMulti(
+            "prefix", "suffix", params("http://127.0.0.1:1"),
+            TEST_KEY, "http://127.0.0.1:1", TEST_MODEL, 3
+        )
+        assertIs<LlamaResponse.ConnectError>(results.single())
+    }
+
+    @Test
+    fun `completeMulti request body contains n parameter`() = runBlocking {
+        var capturedBody: String? = null
+        val url = startServer { ex ->
+            capturedBody = String(ex.requestBody.readAllBytes(), Charsets.UTF_8)
+            val bytes = """{"choices":[{"text":"x"}]}""".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+            ex.close()
+        }
+        client().completeMulti("prefix", "suffix", params(url), TEST_KEY, url, TEST_MODEL, 4)
+        assertNotNull(capturedBody)
+        assertTrue(capturedBody!!.contains("\"n\":4"), "请求体应含 n 参数")
+    }
 }

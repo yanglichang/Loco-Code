@@ -17,7 +17,7 @@ object CompletionSanitizer {
 
     /**
      * 匹配 Qwen / 通用特殊标记,形如 <|fim_prefix|>、<|im_end|>、<|endoftext|> 等。
-     * 出现即删除,避免特殊 token 进入文档。
+     * 出现即终止输出,避免 token 后的 prompt echo 进入文档。
      */
     private val specialTokenRegex = Regex("<\\|[a-zA-Z0-9_]+\\|>")
 
@@ -49,8 +49,8 @@ object CompletionSanitizer {
     ): String {
         if (raw.isEmpty()) return ""
 
-        // 1. 去特殊 token。
-        var s = raw.replace(specialTokenRegex, "")
+        // 1. 特殊 token 表示生成边界，丢弃它以及后续 prompt echo。
+        var s = truncateAtSpecialToken(raw)
 
         // 2. 仅在整段被围栏包裹时去围栏。
         val fencedMatch = fencedRegex.find(s)
@@ -97,7 +97,7 @@ object CompletionSanitizer {
      */
     fun incrementalClean(accumulated: String): String {
         if (accumulated.isEmpty()) return ""
-        var s = accumulated.replace(specialTokenRegex, "")
+        var s = truncateAtSpecialToken(accumulated)
         s = s.replace(partialSpecialTokenRegex, "")
         s = stripControlChars(s)
         s = s.replace("\r\n", "\n").replace("\r", "\n")
@@ -164,21 +164,34 @@ object CompletionSanitizer {
         val lines = s.split('\n')
         if (lines.size < 3) return s
 
-        // 层1:逐行检测。同一行(trim 后,非空)出现 2 次就截断。
+        // 层1:检测相邻重复块。短结构行(如 `}`)本身不构成退化证据。
+        for (start in 1 until lines.size) {
+            val maxBlockLength = minOf(12, start, lines.size - start)
+            for (blockLength in 1..maxBlockLength) {
+                val previousStart = start - blockLength
+                val previous = lines.subList(previousStart, start).map(String::trim)
+                val current = lines.subList(start, start + blockLength).map(String::trim)
+                val signalLength = previous.sumOf(String::length)
+                if (signalLength >= 20 && previous == current) {
+                    return lines.subList(0, start).joinToString("\n")
+                }
+            }
+        }
+
+        // 层2:同一条较长代码行第三次出现时截断。三次比两次更能说明模型退化。
         val seen = HashMap<String, Int>()
         for (i in lines.indices) {
             val trimmed = lines[i].trim()
-            if (trimmed.isEmpty()) continue
+            if (trimmed.length < 20) continue
             val key = trimmed
             val count = seen[key] ?: 0
-            if (count >= 1) {
-                // 第二次出现 → 从该行截断,丢弃后续所有内容
+            if (count >= 2) {
                 return lines.subList(0, i).joinToString("\n")
             }
             seen[key] = count + 1
         }
 
-        // 层2:渐进式重复检测。
+        // 层3:渐进式重复检测。
         // 模型退化时,每行前面会粘越来越多文本,但每行都以相同
         // 的核心内容结尾(如 ".setId(playerEmailRuntime.getId());")。
         // 检测:如果多行的后缀(最后一个分号后的内容)高度相似,截断。
@@ -205,6 +218,11 @@ object CompletionSanitizer {
         }
 
         return s
+    }
+
+    private fun truncateAtSpecialToken(s: String): String {
+        val match = specialTokenRegex.find(s) ?: return s
+        return s.substring(0, match.range.first)
     }
 
     /**

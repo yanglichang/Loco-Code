@@ -4,6 +4,7 @@ import com.intellij.credentialStore.CredentialAttributes
 import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.ServiceManager
+import com.intellij.openapi.diagnostic.logger
 
 /**
  * API key 安全存储(第五阶段)。
@@ -18,12 +19,19 @@ import com.intellij.openapi.components.ServiceManager
 @Service
 class ApiKeyStore {
 
+    private val log = logger<ApiKeyStore>()
+
     /**
      * 从系统 keystore 读取 API key。
      * @return key 明文;未存储或读取失败返回 null。
      */
     fun load(): String? {
-        return PasswordSafe.instance.getPassword(credentialAttributes())
+        return try {
+            PasswordSafe.instance.getPassword(credentialAttributes())
+        } catch (e: Exception) {
+            log.warn("Unable to read API key from PasswordSafe: ${e.message}")
+            null
+        }
     }
 
     /**

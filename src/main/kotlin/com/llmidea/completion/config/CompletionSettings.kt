@@ -136,6 +136,91 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
     var apiModel: String = DEFAULT_API_MODEL
 
     /**
+     * 是否启用 RAG 代码索引(Phase 1)。
+     * 开启后从本地 llama.cpp /embedding 端点生成代码向量,检索相关代码片段
+     * 插入到 FIM prompt,帮助模型理解当前文件之外的代码。
+     * 默认关闭:需要本地 llama.cpp server 加载 embedding 模型(如 bge-small)。
+     */
+    var ragEnabled: Boolean = false
+
+    /**
+     * RAG 上下文最大字符数(Phase 1)。
+     * 从总上下文预算中优先扣除,余量给 crossFile/prefix/suffix。
+     */
+    var ragMaxChars: Int = DEFAULT_RAG_MAX_CHARS
+
+    /**
+     * 是否启用 Code Graph 代码知识图谱(Phase 1)。
+     * 开启后用 Tree-sitter AST 构建符号调用图,查询当前符号的相关上下文。
+     * 默认关闭:原生库未就绪时走正则退化提取。
+     */
+    var graphEnabled: Boolean = false
+
+    /**
+     * Code Graph 上下文最大字符数(Phase 1)。
+     * 从 RAG 预算中分配(共享上限),避免四路分配过于零碎。
+     */
+    var graphMaxChars: Int = DEFAULT_GRAPH_MAX_CHARS
+
+    /**
+     * Embedding 模型名(Phase 1),仅用于显示和预留。
+     * 实际请求 llama.cpp /embedding 不需要指定模型(由 server 加载决定)。
+     */
+    var embeddingModel: String = DEFAULT_EMBEDDING_MODEL
+
+    /**
+     * 是否在项目打开时自动索引(Phase 1)。
+     * 开启后项目打开时后台遍历源文件,生成 embedding 存入 SQLite。
+     * 默认关闭:索引耗时,需用户主动开启。
+     */
+    var autoIndex: Boolean = false
+
+    /**
+     * Embedding server 端口(Phase 1)。
+     * 插件自动启动的 embedding llama-server 监听端口,独立于补全 server。
+     * 默认 8089,避免与补全 server(默认 8080)冲突。
+     */
+    var embeddingPort: Int = DEFAULT_EMBEDDING_PORT
+
+    /**
+     * 是否自动启动 embedding server(Phase 1)。
+     * 开启后 RAG 功能首次使用时自动启动内置 bge-small embedding server。
+     * 默认开启:插件内置 GGUF 模型,无需用户配置。
+     */
+    var autoStartEmbedding: Boolean = true
+
+    /**
+     * 是否启用多候选补全(Phase 2)。
+     * 开启后每次补全生成 N 个候选,经 Ranker 排序后取最优。
+     * 多候选与流式互斥:开启时自动走非流式路径。
+     * 默认关闭:多候选会增加请求次数或延迟,需用户主动开启。
+     */
+    var multiCandidateEnabled: Boolean = false
+
+    /**
+     * 候选数量(Phase 2)。
+     * llama.cpp 后端:N 次并行请求(不同 seed);
+     * DeepSeek 后端:单请求 n 参数,一次返回 N 个 choices。
+     * 默认 3;范围 [2, 5]。
+     */
+    var numCandidates: Int = DEFAULT_NUM_CANDIDATES
+
+    /**
+     * 是否启用 Ranker 排序(Phase 2)。
+     * 开启后对多候选用主模型 logprobs 或启发式评分排序。
+     * 默认关闭:多候选已去重清洗,无排序时取第一个。
+     */
+    var rankerEnabled: Boolean = false
+
+    /**
+     * Ranker 评分方式(Phase 2):
+     *  - `true`:用主模型 logprobs 评分(n_predict=0 + n_probs=1);
+     *  - `false`:用启发式评分(suffix 重叠 + 长度 + 退化检测)。
+     * 默认 `true`:logprobs 评分质量更高。
+     */
+    var rankerByLogprobs: Boolean = true
+
+    /**
      * 启动大模型的脚本路径(可为空)。
      * 状态栏点击"启动大模型"时执行此脚本。
      * 支持 .bat/.cmd(Windows)、.sh(Unix)、.ps1(PowerShell)。
@@ -175,8 +260,8 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
         debounceMs = debounceMs.coerceIn(MIN_DEBOUNCE_MS, MAX_DEBOUNCE_MS)
         prefixChars = prefixChars.coerceAtLeast(0)
         suffixChars = suffixChars.coerceAtLeast(0)
-        contextChars = contextChars.coerceAtLeast(0)
-        maxFileChars = maxFileChars.coerceAtLeast(0)
+        contextChars = contextChars.coerceIn(MIN_CONTEXT_CHARS, MAX_CONTEXT_CHARS)
+        maxFileChars = maxFileChars.coerceIn(MIN_MAX_FILE_CHARS, MAX_MAX_FILE_CHARS)
         disabledLanguages = disabledLanguages.trim()
         // 不能同时为零(否则 FIM 上下文为空)
         if (prefixChars == 0 && suffixChars == 0) {
@@ -215,9 +300,33 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
             backend = DEFAULT_BACKEND
         }
         apiBaseUrl = apiBaseUrl.trim()
-        if (apiBaseUrl.isEmpty()) apiBaseUrl = DEFAULT_API_BASE_URL
+        if (!isValidHttpUrl(apiBaseUrl)) apiBaseUrl = DEFAULT_API_BASE_URL
         apiModel = apiModel.trim()
         if (apiModel.isEmpty()) apiModel = DEFAULT_API_MODEL
+
+        // Phase 1:RAG / Graph 配置规范化。
+        if (ragMaxChars < 0) {
+            ragMaxChars = 0
+        } else if (ragMaxChars > MAX_RAG_MAX_CHARS) {
+            ragMaxChars = MAX_RAG_MAX_CHARS
+        }
+        if (graphMaxChars < 0) {
+            graphMaxChars = 0
+        } else if (graphMaxChars > MAX_GRAPH_MAX_CHARS) {
+            graphMaxChars = MAX_GRAPH_MAX_CHARS
+        }
+        embeddingModel = embeddingModel.trim()
+        if (embeddingModel.isEmpty()) embeddingModel = DEFAULT_EMBEDDING_MODEL
+        if (embeddingPort < MIN_EMBEDDING_PORT || embeddingPort > MAX_EMBEDDING_PORT) {
+            embeddingPort = DEFAULT_EMBEDDING_PORT
+        }
+
+        // Phase 2:多候选与 Ranker 配置规范化。
+        if (numCandidates < MIN_NUM_CANDIDATES) {
+            numCandidates = MIN_NUM_CANDIDATES
+        } else if (numCandidates > MAX_NUM_CANDIDATES) {
+            numCandidates = MAX_NUM_CANDIDATES
+        }
     }
 
     private fun isValidHttpUrl(s: String): Boolean = try {
@@ -263,6 +372,21 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
         const val DEFAULT_BACKEND = LLAMA_CPP_BACKEND
         const val DEFAULT_API_BASE_URL = "https://api.deepseek.com"
         const val DEFAULT_API_MODEL = "deepseek-v4-flash"
+
+        // Phase 1:RAG / Code Graph 配置。
+        const val DEFAULT_RAG_MAX_CHARS = 2000
+        const val MAX_RAG_MAX_CHARS = 10_000
+        const val DEFAULT_GRAPH_MAX_CHARS = 1000
+        const val MAX_GRAPH_MAX_CHARS = 5_000
+        const val DEFAULT_EMBEDDING_MODEL = "bge-small"
+        const val DEFAULT_EMBEDDING_PORT = 8089
+        const val MIN_EMBEDDING_PORT = 1024
+        const val MAX_EMBEDDING_PORT = 65535
+
+        // Phase 2:多候选与 Ranker。
+        const val DEFAULT_NUM_CANDIDATES = 3
+        const val MIN_NUM_CANDIDATES = 2
+        const val MAX_NUM_CANDIDATES = 5
 
         // 合法区间,供 Configurable 校验共用。
         const val MIN_TEMPERATURE = 0.0

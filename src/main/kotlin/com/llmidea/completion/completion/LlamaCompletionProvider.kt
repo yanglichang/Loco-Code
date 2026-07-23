@@ -13,6 +13,8 @@ import com.llmidea.completion.conn.CompletionOutcome
 import com.llmidea.completion.conn.FimRequestData
 import com.llmidea.completion.conn.LlamaConnectionService
 import com.llmidea.completion.completion.StreamingEvent
+import com.llmidea.completion.graph.CodeGraphService
+import com.llmidea.completion.rag.RagRetriever
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -42,16 +44,16 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
 
     override suspend fun getSuggestionDebounced(request: InlineCompletionRequest): InlineCompletionSuggestion {
         val settings = CompletionSettings.instance
-        if (!settings.enabled) return InlineCompletionSuggestion.empty()
+        if (!settings.enabled) return emptySuggestion()
 
         val document = request.document
         // 超大文件跳过,避免大文件拖慢。
-        if (document.textLength > settings.maxFileChars) return InlineCompletionSuggestion.empty()
+        if (document.textLength > settings.maxFileChars) return emptySuggestion()
 
         // 禁用语言跳过。
         val langId = request.file?.language?.id
         if (langId != null && LanguageGate.isDisabled(langId, settings.disabledLanguages)) {
-            return InlineCompletionSuggestion.empty()
+            return emptySuggestion()
         }
 
         val offset = request.endOffset.coerceIn(0, document.textLength)
@@ -74,15 +76,55 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         // 第四阶段:跨文件上下文预算分配。当 crossFileContext != NONE 时,
         // 跨文件字符数优先从总预算扣除,余量给 prefix/suffix。
         val useCrossFile = settings.crossFileContext != CompletionSettings.NONE_CROSS_FILE_MODE
-        val (effCrossFile, effPrefix, effSuffix) = if (useCrossFile) {
-            FimPromptBuilder.effectiveCapsWithCrossFile(settings)
-        } else {
-            val (p, s) = FimPromptBuilder.effectiveCaps(settings)
-            Triple(0, p, s)
-        }
+        // Phase 1:RAG 和 Graph 上下文也参与预算分配。
+        val useRag = settings.ragEnabled
+        val useGraph = settings.graphEnabled
+
+        val allocation = FimPromptBuilder.effectiveCapsWithOptionalContexts(
+            settings, useRag, useGraph, useCrossFile
+        )
+        val effRag = allocation.rag
+        val effGraph = allocation.graph
+        val effCrossFile = allocation.crossFile
+        val effPrefix = allocation.prefix
+        val effSuffix = allocation.suffix
+
         // 跨文件上下文收集:在 PSI 读锁内进行(getSuggestionDebounced 已持锁)。
         val crossFileContext = if (useCrossFile && effCrossFile > 0) {
             CrossFileContextGatherer.gather(psiFile, offset, settings.crossFileContext, effCrossFile)
+        } else ""
+
+        // Phase 1:RAG 上下文检索。
+        // 策略:异步预取 + 内存缓存
+        //  - SQLite 向量索引是持久的(用户点"重建索引"后存磁盘,不丢)
+        //  - 检索结果缓存在内存中(文件路径 → RAG 上下文文本)
+        //  - 补全时取缓存(零延迟);后台 prefetch 更新缓存供下次用
+        //  - 首次补全(无缓存):同步做一次检索(只延迟这一次),后续走缓存
+        //  - 索引为空:跳过 RAG,返回空串
+        val filePath = psiFile?.virtualFile?.path ?: ""
+        val project = psiFile.project
+        val ragContext = if (useRag && effRag > 0 && filePath.isNotEmpty() && RagRetriever.hasIndex(project)) {
+            if (RagRetriever.hasCached(project, filePath)) {
+                val cached = RagRetriever.retrieveCached(project, filePath)
+                // 有缓存:直接用(零延迟),同时后台 prefetch 更新
+                if (RagRetriever.shouldPrefetch(project, filePath)) {
+                    val nearCursor = prefix.takeLast(minOf(prefix.length, 500)).toString()
+                    val query = RagRetriever.buildQuery(psiFile?.name ?: "", nearCursor)
+                    service.prefetchRag(project, query, filePath, effRag)
+                }
+                cached
+            } else {
+                // 首次补全无缓存:同步检索一次(有延迟但只这一次),后续走缓存
+                val nearCursor = prefix.takeLast(minOf(prefix.length, 500)).toString()
+                val query = RagRetriever.buildQuery(psiFile?.name ?: "", nearCursor)
+                service.retrieveRag(project, query, filePath, effRag)
+            }
+        } else ""
+
+        // Phase 1:Code Graph 上下文。
+        val graphContext = if (useGraph && effGraph > 0 && psiFile != null) {
+            val langId = psiFile.language.id
+            CodeGraphService.getInstance(project).relatedSymbols(psiFile, offset, langId, effGraph)
         } else ""
 
         // 手动触发(DirectCall)时允许空文件:只发 metadata-only prompt。
@@ -91,13 +133,11 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
 
         // 按 completionMode 选择 stop tokens:
         //  - SINGLE_LINE:遇 \n 即停,只补当前行;
-        //  - MULTI_LINE:遇 \n\n 停,可补多行块。
-        //    空列表会导致模型陷入重复循环(无限续写同一个块),
-        //    所以恢复 \n\n 作为停止信号。
+        //  - MULTI_LINE:不设置文本 stop,依赖 FIM 自然结束与 maxNewLines 兜底。
         val stopTokens = when (settings.completionMode) {
             CompletionSettings.SINGLE_LINE_MODE -> listOf("\n")
-            CompletionSettings.MULTI_LINE_MODE -> listOf("\n\n")
-            else -> listOf("\n\n")
+            CompletionSettings.MULTI_LINE_MODE -> emptyList()
+            else -> emptyList()
         }
         val params = CompletionCallParams(
             serverUrl = settings.serverUrl,
@@ -118,7 +158,9 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
             metadata = metadata,
             crossFileContext = crossFileContext,
             params = params,
-            allowMetadataOnly = allowMetadataOnly
+            allowMetadataOnly = allowMetadataOnly,
+            ragContext = ragContext,
+            graphContext = graphContext
         )
 
         // Debug:把发给模型的请求信息写到 IDE 日志(Help → Show Log),
@@ -129,17 +171,31 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
             log.debug("FIM request backend=${settings.backend} prefixLen=$prefLen suffixLen=$suffLen effPrefix=$effPrefix effSuffix=$effSuffix")
         }
 
-        // 流式补全。DeepSeek API 后端由 service 内部回退非流式。
-        if (settings.streaming) {
-            return streamCompletion(service, fimData, settings, request)
-        }
+        // Phase 2:多候选生成 + Ranker 排序。
+        // 多候选与流式互斥:多候选模式自动走非流式路径(收集 N 个完整候选 → 排序 → 一次性展示)。
+        // 两种模式互斥；同时开启时优先单请求 streaming，避免每次打字并发 N 次慢请求。
+        val multiCandidate = settings.multiCandidateEnabled && settings.numCandidates > 1 && !settings.streaming
 
-        val outcome = service.requestCompletion(fimData)
+        val path = when {
+            multiCandidate -> "MULTI_CANDIDATE(n=${settings.numCandidates})"
+            settings.streaming -> "STREAMING"
+            else -> "SINGLE"
+        }
+        log.info("Phase2 dispatch path=$path multiCandidateEnabled=${settings.multiCandidateEnabled} streaming=${settings.streaming}")
+
+        val outcome = when {
+            multiCandidate -> service.requestMultiCandidate(fimData, settings.numCandidates)
+            settings.streaming -> {
+                // 流式补全。DeepSeek API 后端由 service 内部回退非流式。
+                return streamCompletion(service, fimData, settings, request)
+            }
+            else -> service.requestCompletion(fimData)
+        }
 
         // 文档已被改动:丢弃这次晚到的响应。
         if (document.modificationStamp != stamp) {
             log.debug("dropping stale inline completion (stamp changed)")
-            return InlineCompletionSuggestion.empty()
+            return emptySuggestion()
         }
 
         return when (outcome) {
@@ -154,14 +210,14 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
                 )
                 // 无条件记录:原始长度 vs 清洗后长度,便于排查重复截断是否生效
                 log.info("completion result: rawLen=$rawLen sanitizedLen=${content.length} truncated=${rawLen > content.length}")
-                if (content.isEmpty()) InlineCompletionSuggestion.empty()
+                if (content.isEmpty()) emptySuggestion()
                 else InlineCompletionSuggestion.withFlow {
                     emit(InlineCompletionGrayTextElement(content))
                 }
             }
             CompletionOutcome.Empty -> {
                 // 模型可达但无建议:静默,不打扰用户。
-                InlineCompletionSuggestion.empty()
+                emptySuggestion()
             }
             is CompletionOutcome.Unavailable -> {
                 // 自动触发失败只更新状态(由 service 负责),不弹通知。
@@ -169,13 +225,16 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
                 if (request.event is InlineCompletionEvent.DirectCall) {
                     FailureNotifier.notifyManualFailure(outcome.reason)
                 }
-                InlineCompletionSuggestion.empty()
+                emptySuggestion()
             }
         }
     }
 
     override suspend fun getDebounceDelay(request: InlineCompletionRequest): Duration =
         CompletionSettings.instance.debounceMs.milliseconds
+
+    private fun emptySuggestion(): InlineCompletionSuggestion =
+        InlineCompletionSuggestion.withFlow { }
 
     override fun isEnabled(event: InlineCompletionEvent): Boolean {
         // 总开关关闭时不补全(含手动)。
@@ -196,8 +255,8 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
      * 流式补全路径(第四阶段):用 [InlineCompletionSuggestion.withFlow] 逐 token
      * 推送 ghost text。
      *
-     * - 每个 [StreamingEvent.Token] 只 emit 相对已展示内容的新增文本;
-     * - [StreamingEvent.Done] 不再追加累计全文,因为 Flow 中的元素会顺序拼接;
+     * 网络层仍逐 token 接收，但 ghost text 在 Done 时统一清洗后展示。
+     * IntelliJ 的追加式 Flow 无法回删已经展示的 suffix 重叠或重复块。
      * - 错误事件:自动触发只更新状态,手动触发额外提示一次。
      * - 取消由平台/协程机制处理,withFlow 的 Flow 收集被取消即停止推送。
      */
@@ -208,25 +267,27 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         request: InlineCompletionRequest
     ): InlineCompletionSuggestion {
         val isDirectCall = request.event is InlineCompletionEvent.DirectCall
+        val document = request.document
+        val stamp = document.modificationStamp
+        val boundedSuffix = ContextTruncator.takeSuffixHead(fimData.suffix, fimData.effSuffix).toString()
         return InlineCompletionSuggestion.withFlow {
             val accumulated = StringBuilder()
-            var emittedText = ""
+            var completed = false
             service.requestStreamingCompletion(fimData).collect { event ->
                 when (event) {
                     is StreamingEvent.Token -> {
                         accumulated.append(event.content)
-                        val delta = CompletionSanitizer.incrementalDelta(
-                            accumulated.toString(),
-                            emittedText,
-                            settings.maxNewLines
-                        ) ?: return@collect
-                        if (delta.isNotEmpty()) {
-                            emit(InlineCompletionGrayTextElement(delta))
-                            emittedText += delta
-                        }
                     }
                     StreamingEvent.Done -> {
-                        // Flow 中已逐段追加完毕;无 token 的 Done 等价于 Empty。
+                        if (!completed && document.modificationStamp == stamp) {
+                            completed = true
+                            val content = CompletionSanitizer.sanitize(
+                                accumulated.toString(),
+                                suffix = boundedSuffix,
+                                maxLines = settings.maxNewLines
+                            )
+                            if (content.isNotEmpty()) emit(InlineCompletionGrayTextElement(content))
+                        }
                     }
                     is StreamingEvent.HttpError,
                     is StreamingEvent.ProtocolError,
