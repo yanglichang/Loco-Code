@@ -70,11 +70,6 @@ class CompletionConfigurable : Configurable {
     // Phase 1:Embedding server 配置。
     private lateinit var embeddingPortField: JBTextField
     private lateinit var autoStartEmbeddingCheck: JBCheckBox
-    // Phase 2:多候选 + Ranker 配置。
-    private lateinit var multiCandidateCheck: JBCheckBox
-    private lateinit var numCandidatesField: JBTextField
-    private lateinit var rankerCheck: JBCheckBox
-    private lateinit var rankerByLogprobsCheck: JBCheckBox
 
     override fun getDisplayName(): String = "LLM 补全"
 
@@ -163,7 +158,7 @@ class CompletionConfigurable : Configurable {
         )
         graphMaxCharsField = JBTextField(settings.graphMaxChars.toString(), 6)
         embeddingModelField = JBTextField(settings.embeddingModel, 20)
-        autoIndexCheck = JBCheckBox("项目打开时自动索引(后台遍历源文件生成 embedding)", settings.autoIndex)
+        autoIndexCheck = JBCheckBox("启用持续增量索引(项目打开时预热,仅更新变化文件)", settings.autoIndex)
         reindexButton = JButton("重建索引").apply {
             addActionListener { runReindex() }
         }
@@ -171,21 +166,6 @@ class CompletionConfigurable : Configurable {
         autoStartEmbeddingCheck = JBCheckBox(
             "自动启动内置 embedding server(插件内置 bge-small 模型,需系统 PATH 中有 llama-server)",
             settings.autoStartEmbedding
-        )
-
-        // Phase 2:多候选 + Ranker 配置。
-        multiCandidateCheck = JBCheckBox(
-            "启用多候选生成(每次补全生成 N 个候选,排序后取最优;自动关闭流式)",
-            settings.multiCandidateEnabled
-        )
-        numCandidatesField = JBTextField(settings.numCandidates.toString(), 4)
-        rankerCheck = JBCheckBox(
-            "启用 Ranker 排序(对多候选用主模型 logprobs 或启发式评分排序)",
-            settings.rankerEnabled
-        )
-        rankerByLogprobsCheck = JBCheckBox(
-            "用 logprobs 评分(关闭则用启发式:suffix 重叠 + 长度 + 退化检测)",
-            settings.rankerByLogprobs
         )
 
         val panel: JPanel = FormBuilder.createFormBuilder()
@@ -238,11 +218,6 @@ class CompletionConfigurable : Configurable {
             .addComponent(JBLabel("代码知识图谱(Phase 1)"))
             .addComponent(graphEnabledCheck)
             .addLabeledComponent("Graph 最大字符数", graphMaxCharsField, true)
-            .addComponent(JBLabel("多候选 + Ranker(Phase 2)"))
-            .addComponent(multiCandidateCheck)
-            .addLabeledComponent("候选数量(2-5)", numCandidatesField, true)
-            .addComponent(rankerCheck)
-            .addComponent(rankerByLogprobsCheck)
             .panel
 
         // 用 JScrollPane 包裹,让 Settings 对话框自动提供垂直滚动条。
@@ -287,11 +262,7 @@ class CompletionConfigurable : Configurable {
                 embeddingModel = embeddingModelField.text,
                 autoIndex = autoIndexCheck.isSelected,
                 embeddingPort = embeddingPortField.text,
-                autoStartEmbedding = autoStartEmbeddingCheck.isSelected,
-                multiCandidateEnabled = multiCandidateCheck.isSelected,
-                numCandidates = numCandidatesField.text,
-                rankerEnabled = rankerCheck.isSelected,
-                rankerByLogprobs = rankerByLogprobsCheck.isSelected
+                autoStartEmbedding = autoStartEmbeddingCheck.isSelected
             )
         } catch (e: com.intellij.openapi.options.ConfigurationException) {
             testStatusLabel.text = "配置非法:${e.message}"
@@ -363,20 +334,14 @@ class CompletionConfigurable : Configurable {
             ) as? String ?: return
             openProjects[choices.indexOf(selected)]
         }
-        val embeddingClient = com.llmidea.completion.rag.EmbeddingClient()
-        val store = com.llmidea.completion.rag.EmbeddingStore.getInstance(project)
-
         reindexButton.isEnabled = false
         testStatusLabel.text = "正在索引 ${project.name} ..."
         var indexed = false
         object : Task.Backgroundable(project, "重建 RAG 代码索引", true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = false
-                if (!LlamaConnectionService.instance.ensureEmbeddingServer()) return
                 indexed = kotlinx.coroutines.runBlocking {
-                    com.llmidea.completion.rag.CodeIndexer.indexProject(
-                        project, indicator, embeddingClient, store
-                    )
+                    com.llmidea.completion.rag.RagProjectIndexService.getInstance(project).rebuildNow()
                 }
             }
 
@@ -443,11 +408,7 @@ class CompletionConfigurable : Configurable {
                 embeddingModelField.text.trim() != settings.embeddingModel ||
                 autoIndexCheck.isSelected != settings.autoIndex ||
                 embeddingPortField.text.toIntOrNull() != settings.embeddingPort ||
-                autoStartEmbeddingCheck.isSelected != settings.autoStartEmbedding ||
-                multiCandidateCheck.isSelected != settings.multiCandidateEnabled ||
-                numCandidatesField.text.toIntOrNull() != settings.numCandidates ||
-                rankerCheck.isSelected != settings.rankerEnabled ||
-                rankerByLogprobsCheck.isSelected != settings.rankerByLogprobs
+                autoStartEmbeddingCheck.isSelected != settings.autoStartEmbedding
     }
 
     override fun apply() {
@@ -479,11 +440,7 @@ class CompletionConfigurable : Configurable {
             embeddingModel = embeddingModelField.text,
             autoIndex = autoIndexCheck.isSelected,
             embeddingPort = embeddingPortField.text,
-            autoStartEmbedding = autoStartEmbeddingCheck.isSelected,
-            multiCandidateEnabled = multiCandidateCheck.isSelected,
-            numCandidates = numCandidatesField.text,
-            rankerEnabled = rankerCheck.isSelected,
-            rankerByLogprobs = rankerByLogprobsCheck.isSelected
+            autoStartEmbedding = autoStartEmbeddingCheck.isSelected
         )
 
         // PasswordSafe 写入可能失败，必须在修改普通设置前完成。
@@ -535,12 +492,11 @@ class CompletionConfigurable : Configurable {
                 com.llmidea.completion.rag.EmbeddingServerRunner.instance.stop()
             }
         }
-
-        // Phase 2:多候选 + Ranker 配置。
-        settings.multiCandidateEnabled = validated.multiCandidateEnabled
-        settings.numCandidates = validated.numCandidates
-        settings.rankerEnabled = validated.rankerEnabled
-        settings.rankerByLogprobs = validated.rankerByLogprobs
+        if (settings.ragEnabled) {
+            com.intellij.openapi.project.ProjectManager.getInstance().openProjects.forEach { project ->
+                com.llmidea.completion.rag.RagProjectIndexService.getInstance(project).refreshSettings()
+            }
+        }
 
         // 配置变更(Server URL 等)后,旧连接状态与熔断可能已失效:重置并在后台重试探活。
         val service = LlamaConnectionService.instance
@@ -587,9 +543,5 @@ class CompletionConfigurable : Configurable {
         autoIndexCheck.isSelected = settings.autoIndex
         embeddingPortField.text = settings.embeddingPort.toString()
         autoStartEmbeddingCheck.isSelected = settings.autoStartEmbedding
-        multiCandidateCheck.isSelected = settings.multiCandidateEnabled
-        numCandidatesField.text = settings.numCandidates.toString()
-        rankerCheck.isSelected = settings.rankerEnabled
-        rankerByLogprobsCheck.isSelected = settings.rankerByLogprobs
     }
 }

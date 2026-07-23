@@ -231,4 +231,33 @@ class CompletionSanitizerTest {
 
         assertEquals("foo", emitted)
     }
+
+    @Test
+    fun `streaming delta holds possible suffix overlap`() {
+        val suffix = "); existingCode"
+        var emitted = ""
+
+        val first = CompletionSanitizer.incrementalDelta("foo(", emitted, suffix = suffix)
+        emitted += first.orEmpty()
+        assertEquals("foo(", emitted)
+
+        val second = CompletionSanitizer.incrementalDelta("foo()", emitted, suffix = suffix)
+        emitted += second.orEmpty()
+        assertEquals("foo(", emitted)
+
+        val third = CompletionSanitizer.incrementalDelta("foo();", emitted, suffix = suffix)
+        emitted += third.orEmpty()
+        assertEquals("foo(", emitted)
+        assertEquals("foo(", CompletionSanitizer.sanitize("foo();", suffix))
+    }
+
+    @Test
+    fun `streaming delta releases suffix candidate after mismatch`() {
+        val suffix = "result"
+        val held = CompletionSanitizer.incrementalDelta("r", "", suffix = suffix)
+        assertEquals("", held)
+
+        val released = CompletionSanitizer.incrementalDelta("return", "", suffix = suffix)
+        assertEquals("return", released)
+    }
 }

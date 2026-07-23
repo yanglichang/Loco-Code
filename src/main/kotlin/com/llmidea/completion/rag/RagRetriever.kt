@@ -49,12 +49,14 @@ object RagRetriever {
     suspend fun prefetch(project: Project, query: String, filePath: String, maxChars: Int, topK: Int = 5) {
         if (query.isBlank() || filePath.isBlank() || maxChars <= 0) return
         val key = cacheKey(project, filePath)
-        if (!prefetching.add(key)) return // 已在预计算中
-        lastPrefetchAt[key] = System.currentTimeMillis()
+        if (!prefetching.contains(key) && !prefetching.add(key)) return
+        lastPrefetchAt.putIfAbsent(key, System.currentTimeMillis())
 
         try {
-            val result = doRetrieve(project, query, maxChars, topK)
+            val result = doRetrieve(project, query, filePath, maxChars, topK)
             cache[key] = result
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             log.warn("RAG prefetch failed for $filePath: ${e.message}")
         } finally {
@@ -90,7 +92,7 @@ object RagRetriever {
         maxChars: Int,
         topK: Int = 5
     ): String {
-        val result = doRetrieve(project, query, maxChars, topK)
+        val result = doRetrieve(project, query, filePath, maxChars, topK)
         if (filePath.isNotBlank()) cache[cacheKey(project, filePath)] = result
         return result
     }
@@ -98,14 +100,20 @@ object RagRetriever {
     /**
      * 实际的检索逻辑:生成查询 embedding → 向量搜索 → 格式化。
      */
-    private suspend fun doRetrieve(project: Project, query: String, maxChars: Int, topK: Int): String {
+    private suspend fun doRetrieve(
+        project: Project,
+        query: String,
+        filePath: String,
+        maxChars: Int,
+        topK: Int
+    ): String {
         if (query.isBlank() || maxChars <= 0) return ""
 
         val store = EmbeddingStore.getInstance(project)
         if (!store.hasData()) return ""
 
         // EmbeddingClient.embed() 会自动选择 embedding server 或回退到补全 server
-        val resp = embeddingClient.embed(query)
+        val resp = EmbeddingScheduler.instance.runQuery { embeddingClient.embed(query) }
         val queryVec = when (resp) {
             is EmbeddingResponse.Ok -> resp.embedding
             else -> {
@@ -114,7 +122,7 @@ object RagRetriever {
             }
         }
 
-        val scored = store.search(queryVec, topK)
+        val scored = store.search(queryVec, topK, excludeFilePath = filePath)
         if (scored.isEmpty()) return ""
 
         return RagFormatter.format(scored, maxChars)
@@ -133,11 +141,21 @@ object RagRetriever {
      * 条件:不在预计算中,且索引有数据。
      */
     fun shouldPrefetch(project: Project, filePath: String): Boolean {
+        return reservePrefetch(project, filePath)
+    }
+
+    fun reservePrefetch(project: Project, filePath: String): Boolean {
         if (filePath.isBlank()) return false
         val key = cacheKey(project, filePath)
-        if (prefetching.contains(key)) return false
         if (System.currentTimeMillis() - (lastPrefetchAt[key] ?: 0L) < PREFETCH_INTERVAL_MILLIS) return false
-        return EmbeddingStore.getInstance(project).hasData()
+        if (!EmbeddingStore.getInstance(project).hasData()) return false
+        if (!prefetching.add(key)) return false
+        lastPrefetchAt[key] = System.currentTimeMillis()
+        return true
+    }
+
+    fun releasePrefetch(project: Project, filePath: String) {
+        prefetching.remove(cacheKey(project, filePath))
     }
 
     /**
@@ -157,8 +175,17 @@ object RagRetriever {
         lastPrefetchAt.clear()
     }
 
+    fun clearProject(project: Project) {
+        val prefix = projectPrefix(project)
+        cache.keys.filter { it.startsWith(prefix) }.forEach(cache::remove)
+        prefetching.filter { it.startsWith(prefix) }.forEach(prefetching::remove)
+        lastPrefetchAt.keys.filter { it.startsWith(prefix) }.forEach(lastPrefetchAt::remove)
+    }
+
     private fun cacheKey(project: Project, filePath: String): String =
-        "${project.locationHash}:$filePath"
+        "${projectPrefix(project)}$filePath"
+
+    private fun projectPrefix(project: Project): String = "${project.locationHash}:"
 
     private const val PREFETCH_INTERVAL_MILLIS = 5_000L
 

@@ -6,14 +6,18 @@ import com.intellij.codeInsight.inline.completion.InlineCompletionProviderID
 import com.intellij.codeInsight.inline.completion.InlineCompletionRequest
 import com.intellij.codeInsight.inline.completion.InlineCompletionSuggestion
 import com.intellij.codeInsight.inline.completion.elements.InlineCompletionGrayTextElement
+import com.intellij.openapi.application.ApplicationInfo
+import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.ide.PowerSaveMode
+import com.intellij.openapi.project.Project
 import com.llmidea.completion.config.CompletionSettings
 import com.llmidea.completion.conn.CompletionOutcome
 import com.llmidea.completion.conn.FimRequestData
 import com.llmidea.completion.conn.LlamaConnectionService
 import com.llmidea.completion.completion.StreamingEvent
 import com.llmidea.completion.graph.CodeGraphService
+import com.llmidea.completion.rag.RagProjectIndexService
 import com.llmidea.completion.rag.RagRetriever
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -42,17 +46,36 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
     private val log = logger<LlamaCompletionProvider>()
     private val service get() = LlamaConnectionService.instance
 
+    init {
+        log.info("inline completion provider loaded (IDE build=${ApplicationInfo.getInstance().build.asString()})")
+    }
+
     override suspend fun getSuggestionDebounced(request: InlineCompletionRequest): InlineCompletionSuggestion {
         val settings = CompletionSettings.instance
         if (!settings.enabled) return emptySuggestion()
+
+        if (request.event is InlineCompletionEvent.DirectCall) {
+            log.info("manual inline completion requested (backend=${settings.backend}, streaming=${settings.streaming})")
+        }
 
         val document = request.document
         // 超大文件跳过,避免大文件拖慢。
         if (document.textLength > settings.maxFileChars) return emptySuggestion()
 
+        val psiFile = request.file
+        // 261 平台在 DefaultDispatcher 上执行防抖回调,不会隐式持有 PSI 读锁。
+        val psiSnapshot = ReadAction.compute<PsiFileSnapshot?, RuntimeException> {
+            if (!psiFile.isValid) return@compute null
+            PsiFileSnapshot(
+                languageId = psiFile.language.id,
+                fileName = psiFile.name,
+                filePath = psiFile.virtualFile?.path.orEmpty(),
+                project = psiFile.project
+            )
+        } ?: return emptySuggestion()
+
         // 禁用语言跳过。
-        val langId = request.file?.language?.id
-        if (langId != null && LanguageGate.isDisabled(langId, settings.disabledLanguages)) {
+        if (LanguageGate.isDisabled(psiSnapshot.languageId, settings.disabledLanguages)) {
             return emptySuggestion()
         }
 
@@ -68,9 +91,8 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         val suffix = cs.subSequence(offset, cs.length)
 
         // 第四阶段:文件元信息(文件名/语言),帮助模型区分语言、辅助空文件补全。
-        val psiFile = request.file
         val metadata = if (settings.includeMetadata) {
-            FimPromptBuilder.buildMetadata(psiFile?.name, psiFile?.language?.id)
+            FimPromptBuilder.buildMetadata(psiSnapshot.fileName, psiSnapshot.languageId)
         } else null
 
         // 第四阶段:跨文件上下文预算分配。当 crossFileContext != NONE 时,
@@ -79,9 +101,16 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         // Phase 1:RAG 和 Graph 上下文也参与预算分配。
         val useRag = settings.ragEnabled
         val useGraph = settings.graphEnabled
+        val project = psiSnapshot.project
+        val ragIndexService = if (useRag) {
+            RagProjectIndexService.getInstance(project).also { it.start() }
+        } else null
+        val cachedRagContext = if (useRag && psiSnapshot.filePath.isNotEmpty()) {
+            RagRetriever.retrieveCached(project, psiSnapshot.filePath)
+        } else ""
 
         val allocation = FimPromptBuilder.effectiveCapsWithOptionalContexts(
-            settings, useRag, useGraph, useCrossFile
+            settings, cachedRagContext.isNotBlank(), useGraph, useCrossFile
         )
         val effRag = allocation.rag
         val effGraph = allocation.graph
@@ -89,7 +118,7 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         val effPrefix = allocation.prefix
         val effSuffix = allocation.suffix
 
-        // 跨文件上下文收集:在 PSI 读锁内进行(getSuggestionDebounced 已持锁)。
+        // 收集器内部只在读取 PSI 时短暂持有读锁。
         val crossFileContext = if (useCrossFile && effCrossFile > 0) {
             CrossFileContextGatherer.gather(psiFile, offset, settings.crossFileContext, effCrossFile)
         } else ""
@@ -99,32 +128,30 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         //  - SQLite 向量索引是持久的(用户点"重建索引"后存磁盘,不丢)
         //  - 检索结果缓存在内存中(文件路径 → RAG 上下文文本)
         //  - 补全时取缓存(零延迟);后台 prefetch 更新缓存供下次用
-        //  - 首次补全(无缓存):同步做一次检索(只延迟这一次),后续走缓存
+        //  - 首次补全不等待查询 embedding,后台结果供后续补全使用
         //  - 索引为空:跳过 RAG,返回空串
-        val filePath = psiFile?.virtualFile?.path ?: ""
-        val project = psiFile.project
-        val ragContext = if (useRag && effRag > 0 && filePath.isNotEmpty() && RagRetriever.hasIndex(project)) {
-            if (RagRetriever.hasCached(project, filePath)) {
-                val cached = RagRetriever.retrieveCached(project, filePath)
-                // 有缓存:直接用(零延迟),同时后台 prefetch 更新
-                if (RagRetriever.shouldPrefetch(project, filePath)) {
-                    val nearCursor = prefix.takeLast(minOf(prefix.length, 500)).toString()
-                    val query = RagRetriever.buildQuery(psiFile?.name ?: "", nearCursor)
-                    service.prefetchRag(project, query, filePath, effRag)
-                }
-                cached
-            } else {
-                // 首次补全无缓存:同步检索一次(有延迟但只这一次),后续走缓存
-                val nearCursor = prefix.takeLast(minOf(prefix.length, 500)).toString()
-                val query = RagRetriever.buildQuery(psiFile?.name ?: "", nearCursor)
-                service.retrieveRag(project, query, filePath, effRag)
-            }
+        val filePath = psiSnapshot.filePath
+        val ragContext = if (useRag && effRag > 0 && filePath.isNotEmpty()) {
+            // 补全热路径只读缓存;首次和过期检索均在后台完成,供后续请求使用。
+            val nearCursor = prefix.takeLast(minOf(prefix.length, 500)).toString()
+            val query = RagRetriever.buildQuery(psiSnapshot.fileName, nearCursor)
+            ragIndexService?.prefetchRag(query, filePath, settings.ragMaxChars)
+            ContextTruncator.takeSuffixHead(cachedRagContext, effRag).toString()
+        } else if (useRag && filePath.isNotEmpty()) {
+            val nearCursor = prefix.takeLast(minOf(prefix.length, 500)).toString()
+            val query = RagRetriever.buildQuery(psiSnapshot.fileName, nearCursor)
+            ragIndexService?.prefetchRag(query, filePath, settings.ragMaxChars)
+            ""
         } else ""
 
         // Phase 1:Code Graph 上下文。
-        val graphContext = if (useGraph && effGraph > 0 && psiFile != null) {
-            val langId = psiFile.language.id
-            CodeGraphService.getInstance(project).relatedSymbols(psiFile, offset, langId, effGraph)
+        val graphContext = if (useGraph && effGraph > 0) {
+            CodeGraphService.getInstance(project).relatedSymbols(
+                psiFile,
+                offset,
+                psiSnapshot.languageId,
+                effGraph
+            )
         } else ""
 
         // 手动触发(DirectCall)时允许空文件:只发 metadata-only prompt。
@@ -171,25 +198,11 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
             log.debug("FIM request backend=${settings.backend} prefixLen=$prefLen suffixLen=$suffLen effPrefix=$effPrefix effSuffix=$effSuffix")
         }
 
-        // Phase 2:多候选生成 + Ranker 排序。
-        // 多候选与流式互斥:多候选模式自动走非流式路径(收集 N 个完整候选 → 排序 → 一次性展示)。
-        // 两种模式互斥；同时开启时优先单请求 streaming，避免每次打字并发 N 次慢请求。
-        val multiCandidate = settings.multiCandidateEnabled && settings.numCandidates > 1 && !settings.streaming
-
-        val path = when {
-            multiCandidate -> "MULTI_CANDIDATE(n=${settings.numCandidates})"
-            settings.streaming -> "STREAMING"
-            else -> "SINGLE"
-        }
-        log.info("Phase2 dispatch path=$path multiCandidateEnabled=${settings.multiCandidateEnabled} streaming=${settings.streaming}")
-
-        val outcome = when {
-            multiCandidate -> service.requestMultiCandidate(fimData, settings.numCandidates)
-            settings.streaming -> {
-                // 流式补全。DeepSeek API 后端由 service 内部回退非流式。
-                return streamCompletion(service, fimData, settings, request)
-            }
-            else -> service.requestCompletion(fimData)
+        val outcome = if (settings.streaming) {
+            // 流式补全。DeepSeek API 后端由 service 内部回退非流式。
+            return streamCompletion(service, fimData, settings, request)
+        } else {
+            service.requestCompletion(fimData)
         }
 
         // 文档已被改动:丢弃这次晚到的响应。
@@ -255,8 +268,8 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
      * 流式补全路径(第四阶段):用 [InlineCompletionSuggestion.withFlow] 逐 token
      * 推送 ghost text。
      *
-     * 网络层仍逐 token 接收，但 ghost text 在 Done 时统一清洗后展示。
-     * IntelliJ 的追加式 Flow 无法回删已经展示的 suffix 重叠或重复块。
+     * 网络层逐 token 接收并增量展示。可能与 suffix 重叠的末尾会暂存到
+     * Done 后统一清洗,避免先展示后无法回删。
      * - 错误事件:自动触发只更新状态,手动触发额外提示一次。
      * - 取消由平台/协程机制处理,withFlow 的 Flow 收集被取消即停止推送。
      */
@@ -272,21 +285,47 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         val boundedSuffix = ContextTruncator.takeSuffixHead(fimData.suffix, fimData.effSuffix).toString()
         return InlineCompletionSuggestion.withFlow {
             val accumulated = StringBuilder()
+            val emitted = StringBuilder()
             var completed = false
+            var incrementalStopped = false
             service.requestStreamingCompletion(fimData).collect { event ->
                 when (event) {
                     is StreamingEvent.Token -> {
                         accumulated.append(event.content)
+                        if (!incrementalStopped && document.modificationStamp == stamp) {
+                            val delta = CompletionSanitizer.incrementalDelta(
+                                accumulated = accumulated.toString(),
+                                alreadyEmitted = emitted.toString(),
+                                maxLines = settings.maxNewLines,
+                                suffix = boundedSuffix
+                            )
+                            if (delta == null) {
+                                incrementalStopped = true
+                            } else if (delta.isNotEmpty()) {
+                                emitted.append(delta)
+                                emit(InlineCompletionGrayTextElement(delta))
+                            }
+                        }
                     }
                     StreamingEvent.Done -> {
                         if (!completed && document.modificationStamp == stamp) {
                             completed = true
+                            val rawLength = accumulated.length
                             val content = CompletionSanitizer.sanitize(
                                 accumulated.toString(),
                                 suffix = boundedSuffix,
                                 maxLines = settings.maxNewLines
                             )
-                            if (content.isNotEmpty()) emit(InlineCompletionGrayTextElement(content))
+                            log.info(
+                                "streaming completion result: rawLen=$rawLength " +
+                                    "sanitizedLen=${content.length} truncated=${rawLength > content.length}"
+                            )
+                            if (!incrementalStopped && content.startsWith(emitted)) {
+                                val finalDelta = content.substring(emitted.length)
+                                if (finalDelta.isNotEmpty()) emit(InlineCompletionGrayTextElement(finalDelta))
+                            }
+                        } else if (!completed) {
+                            log.debug("dropping stale streaming inline completion (stamp changed)")
                         }
                     }
                     is StreamingEvent.HttpError,
@@ -306,4 +345,11 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
             }
         }
     }
+
+    private data class PsiFileSnapshot(
+        val languageId: String,
+        val fileName: String,
+        val filePath: String,
+        val project: Project
+    )
 }

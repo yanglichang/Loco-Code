@@ -111,17 +111,33 @@ object CompletionSanitizer {
      * 因此这里必须返回相对 [alreadyEmitted] 的增量,不能再次返回累计全文。
      * 清洗结果若不再以已展示内容开头,说明它需要回删旧内容;平台的追加式 Flow
      * 无法安全表达回删,此时返回 null,由调用方停止追加。
+     * 与 [suffix] 前缀匹配的末尾会暂不返回,直到后续字符证明它不是重叠内容,
+     * 或最终 [sanitize] 确认应当去除。
      */
     internal fun incrementalDelta(
         accumulated: String,
         alreadyEmitted: String,
-        maxLines: Int = MAX_LINES
+        maxLines: Int = MAX_LINES,
+        suffix: String = ""
     ): String? {
         var cleaned = incrementalClean(accumulated)
         cleaned = capLines(cleaned, maxLines)
         cleaned = capChars(cleaned, MAX_CHARS)
-        if (!cleaned.startsWith(alreadyEmitted)) return null
-        return cleaned.substring(alreadyEmitted.length)
+        val normalizedSuffix = suffix.replace("\r\n", "\n").replace("\r", "\n")
+        val pendingOverlap = pendingSuffixOverlap(cleaned, normalizedSuffix)
+        val safeToEmit = cleaned.substring(0, cleaned.length - pendingOverlap)
+        if (!safeToEmit.startsWith(alreadyEmitted)) return null
+        return safeToEmit.substring(alreadyEmitted.length)
+    }
+
+    private fun pendingSuffixOverlap(result: String, suffix: String): Int {
+        if (result.isEmpty() || suffix.isEmpty()) return 0
+        val maxOverlap = minOf(MAX_OVERLAP, result.length, suffix.length)
+        var overlap = 0
+        for (len in 1..maxOverlap) {
+            if (endsWith(result, len, suffix)) overlap = len
+        }
+        return overlap
     }
 
     /**

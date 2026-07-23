@@ -2,7 +2,6 @@ package com.llmidea.completion.rag
 
 import com.google.gson.Gson
 import com.intellij.openapi.diagnostic.logger
-import com.llmidea.completion.config.CompletionSettings
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.net.URI
 import java.net.http.HttpClient
@@ -103,19 +102,11 @@ class EmbeddingClient(
     }
 
     /**
-     * 便捷入口:指向插件自动管理的 embedding server。
-     * 优先用 [EmbeddingServerRunner.serverUrl];若 embedding server 未运行,
-     * 回退到补全 server 地址(用户可能把 embedding 模型加载在同一个 server 上)。
+     * 便捷入口:始终指向专用 embedding server。
+     * 索引和查询必须使用同一个向量模型,不能在服务离线时偷偷回退到代码补全模型。
      */
     suspend fun embed(text: String): EmbeddingResponse {
-        val runner = EmbeddingServerRunner.instance
-        val serverUrl = if (runner.isRunning()) {
-            runner.serverUrl()
-        } else {
-            // 回退到补全 server(用户可能在同一个 llama-server 上加载了 embedding 模型)
-            CompletionSettings.instance.serverUrl
-        }
-        return embed(text, serverUrl)
+        return embed(text, EmbeddingServerRunner.instance.serverUrl())
     }
 
     private suspend fun <T> awaitCancellable(future: CompletableFuture<T>): T =

@@ -190,37 +190,6 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
     var autoStartEmbedding: Boolean = true
 
     /**
-     * 是否启用多候选补全(Phase 2)。
-     * 开启后每次补全生成 N 个候选,经 Ranker 排序后取最优。
-     * 多候选与流式互斥:开启时自动走非流式路径。
-     * 默认关闭:多候选会增加请求次数或延迟,需用户主动开启。
-     */
-    var multiCandidateEnabled: Boolean = false
-
-    /**
-     * 候选数量(Phase 2)。
-     * llama.cpp 后端:N 次并行请求(不同 seed);
-     * DeepSeek 后端:单请求 n 参数,一次返回 N 个 choices。
-     * 默认 3;范围 [2, 5]。
-     */
-    var numCandidates: Int = DEFAULT_NUM_CANDIDATES
-
-    /**
-     * 是否启用 Ranker 排序(Phase 2)。
-     * 开启后对多候选用主模型 logprobs 或启发式评分排序。
-     * 默认关闭:多候选已去重清洗,无排序时取第一个。
-     */
-    var rankerEnabled: Boolean = false
-
-    /**
-     * Ranker 评分方式(Phase 2):
-     *  - `true`:用主模型 logprobs 评分(n_predict=0 + n_probs=1);
-     *  - `false`:用启发式评分(suffix 重叠 + 长度 + 退化检测)。
-     * 默认 `true`:logprobs 评分质量更高。
-     */
-    var rankerByLogprobs: Boolean = true
-
-    /**
      * 启动大模型的脚本路径(可为空)。
      * 状态栏点击"启动大模型"时执行此脚本。
      * 支持 .bat/.cmd(Windows)、.sh(Unix)、.ps1(PowerShell)。
@@ -320,13 +289,6 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
         if (embeddingPort < MIN_EMBEDDING_PORT || embeddingPort > MAX_EMBEDDING_PORT) {
             embeddingPort = DEFAULT_EMBEDDING_PORT
         }
-
-        // Phase 2:多候选与 Ranker 配置规范化。
-        if (numCandidates < MIN_NUM_CANDIDATES) {
-            numCandidates = MIN_NUM_CANDIDATES
-        } else if (numCandidates > MAX_NUM_CANDIDATES) {
-            numCandidates = MAX_NUM_CANDIDATES
-        }
     }
 
     private fun isValidHttpUrl(s: String): Boolean = try {
@@ -382,11 +344,6 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
         const val DEFAULT_EMBEDDING_PORT = 8089
         const val MIN_EMBEDDING_PORT = 1024
         const val MAX_EMBEDDING_PORT = 65535
-
-        // Phase 2:多候选与 Ranker。
-        const val DEFAULT_NUM_CANDIDATES = 3
-        const val MIN_NUM_CANDIDATES = 2
-        const val MAX_NUM_CANDIDATES = 5
 
         // 合法区间,供 Configurable 校验共用。
         const val MIN_TEMPERATURE = 0.0

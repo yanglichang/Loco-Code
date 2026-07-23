@@ -167,7 +167,8 @@ class EmbeddingServerRunner {
      * 查找 llama-server 可执行文件。
      * 查找顺序:
      *  1. 用户配置的启动脚本同目录;
-     *  2. 系统 PATH。
+     *  2. bat/cmd 启动脚本通过 cd/chdir/pushd 指定的工作目录;
+     *  3. 系统 PATH。
      */
     private fun findLlamaServer(): String? {
         // 1. 启动脚本同目录
@@ -181,9 +182,15 @@ class EmbeddingServerRunner {
                     if (candidate.canExecute()) return candidate.absolutePath
                 }
             }
+
+            // 启动脚本经常放在上级目录,再用 `cd /d` 切到 llama.cpp 目录。
+            findLlamaServerFromBatchScript(File(startScript), llamaServerNames)?.let { candidate ->
+                log.info("从启动脚本工作目录找到 llama-server: ${candidate.absolutePath}")
+                return candidate.absolutePath
+            }
         }
 
-        // 2. 系统 PATH
+        // 3. 系统 PATH
         val pathDirs = System.getenv("PATH")?.split(File.pathSeparator) ?: emptyList()
         for (dir in pathDirs) {
             for (name in llamaServerNames) {
@@ -196,6 +203,35 @@ class EmbeddingServerRunner {
     }
 
     companion object {
+        private val BATCH_WORKING_DIRECTORY = Regex(
+            """(?i)^\s*(?:cd|chdir|pushd)\s+(?:/d\s+)?(?:"([^"]+)"|([^\s&|]+))"""
+        )
+
+        internal fun findLlamaServerFromBatchScript(script: File, names: List<String>): File? {
+            val extension = script.extension.lowercase()
+            if (!script.isFile || (extension != "bat" && extension != "cmd")) return null
+
+            return try {
+                script.useLines { lines ->
+                    lines.mapNotNull { line ->
+                        val match = BATCH_WORKING_DIRECTORY.find(line) ?: return@mapNotNull null
+                        val rawPath = match.groupValues[1].ifEmpty { match.groupValues[2] }
+                        val scriptDir = script.parentFile ?: File(".")
+                        val expandedPath = if (rawPath.startsWith("%~dp0", ignoreCase = true)) {
+                            File(scriptDir, rawPath.substring(5))
+                        } else {
+                            File(rawPath).let { if (it.isAbsolute) it else File(scriptDir, rawPath) }
+                        }
+                        names.asSequence()
+                            .map { File(expandedPath, it) }
+                            .firstOrNull { it.canExecute() }
+                    }.firstOrNull()
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
         val instance: EmbeddingServerRunner
             get() = ApplicationManager.getApplication().getService(EmbeddingServerRunner::class.java)
     }

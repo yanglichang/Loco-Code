@@ -1,6 +1,7 @@
 package com.llmidea.completion.graph
 
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.project.Project
 import com.intellij.psi.PsiFile
@@ -24,6 +25,8 @@ class CodeGraphService : Disposable {
 
     /** 文件路径 → 该文件的 Code Graph(局部缓存)。 */
     private val fileGraphs = ConcurrentHashMap<String, CodeGraph>()
+    private val fileGraphStamps = ConcurrentHashMap<String, Long>()
+    private val fileGraphUpdatedAt = ConcurrentHashMap<String, Long>()
 
     /** 合并后的全局图(延迟计算,文件变化时失效)。 */
     @Volatile
@@ -39,17 +42,42 @@ class CodeGraphService : Disposable {
 
     /**
      * 为指定文件构建(或刷新)局部 Code Graph。
-     * 在读锁内调用(由 [com.llmidea.completion.completion.LlamaCompletionProvider] 保证)。
+     * 可从后台线程调用;内部只在复制 PSI 文件快照时持有读锁。
      *
      * @param psiFile    要解析的文件
      * @param languageId 语言 ID
      * @return 该文件的 Code Graph(可能为空图)
      */
     fun indexFile(psiFile: PsiFile, languageId: String): CodeGraph {
-        val filePath = psiFile.virtualFile?.path ?: psiFile.name
-        val nodes = TreeSitterParser.parse(psiFile, languageId)
-        val fileGraph = GraphBuilder.build(nodes, filePath)
-        fileGraphs[filePath] = fileGraph
+        val identity = ReadAction.compute<SourceIdentity?, RuntimeException> {
+            if (!psiFile.isValid) return@compute null
+            SourceIdentity(
+                filePath = psiFile.virtualFile?.path ?: psiFile.name,
+                modificationStamp = psiFile.viewProvider.document?.modificationStamp
+                    ?: psiFile.virtualFile?.modificationStamp
+                    ?: -1L
+            )
+        } ?: return CodeGraph()
+
+        val cached = fileGraphs[identity.filePath]
+        if (cached != null) {
+            val unchanged = fileGraphStamps[identity.filePath] == identity.modificationStamp
+            val recentlyParsed = System.currentTimeMillis() -
+                (fileGraphUpdatedAt[identity.filePath] ?: 0L) < GRAPH_REFRESH_INTERVAL_MILLIS
+            // 输入期间允许图上下文短暂滞后,避免每个字符都运行一次原生解析。
+            if (unchanged || recentlyParsed) return cached
+        }
+
+        val source = ReadAction.compute<String?, RuntimeException> {
+            if (psiFile.isValid) psiFile.text else null
+        } ?: return cached ?: CodeGraph()
+
+        // 原生解析可能较慢,必须在读锁外执行。
+        val nodes = TreeSitterParser.parseSource(source, languageId)
+        val fileGraph = GraphBuilder.build(nodes, identity.filePath)
+        fileGraphs[identity.filePath] = fileGraph
+        fileGraphStamps[identity.filePath] = identity.modificationStamp
+        fileGraphUpdatedAt[identity.filePath] = System.currentTimeMillis()
         cachedGlobalGraph = null // 失效缓存
         return fileGraph
     }
@@ -79,10 +107,11 @@ class CodeGraphService : Disposable {
         if (fileGraph.isEmpty()) return ""
 
         // 根据 offset 估算当前行号
-        val doc = psiFile.viewProvider.document
-        val currentLine = if (doc != null && offset >= 0 && offset <= doc.textLength) {
-            doc.getLineNumber(offset)
-        } else 0
+        val currentLine = ReadAction.compute<Int, RuntimeException> {
+            if (!psiFile.isValid) return@compute 0
+            val doc = psiFile.viewProvider.document
+            if (doc != null && offset >= 0 && offset <= doc.textLength) doc.getLineNumber(offset) else 0
+        }
 
         // 在当前文件图中找到包含当前行的方法或类
         val currentSymbol = findContainingSymbol(fileGraph, currentLine)
@@ -118,6 +147,8 @@ class CodeGraphService : Disposable {
      */
     fun clear() {
         fileGraphs.clear()
+        fileGraphStamps.clear()
+        fileGraphUpdatedAt.clear()
         cachedGlobalGraph = null
     }
 
@@ -126,6 +157,13 @@ class CodeGraphService : Disposable {
     }
 
     companion object {
+        private const val GRAPH_REFRESH_INTERVAL_MILLIS = 5_000L
+
         fun getInstance(project: Project): CodeGraphService = project.getService(CodeGraphService::class.java)
     }
+
+    private data class SourceIdentity(
+        val filePath: String,
+        val modificationStamp: Long
+    )
 }

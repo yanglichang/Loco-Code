@@ -1,7 +1,7 @@
 # LLM Idea Completion
 
 基于 llama.cpp 本地推理或 DeepSeek API 的 JetBrains IDE 内联代码补全插件。
-在编辑器光标处给出灰色 ghost text，支持多种后端、流式输出、跨文件上下文、AST 代码图、RAG 检索增强和候选重新排序。
+在编辑器光标处给出灰色 ghost text，支持多后端、流式输出、跨文件上下文、AST 代码图、RAG 增量索引。
 
 ## 架构
 
@@ -15,19 +15,14 @@ LlamaCompletionProvider  ── 防抖 + 取消 + 文档版本校验
 LlamaConnectionService  ── 状态机 / 熔断 / 按 backend 路由
         │
         ├── LLAMA_CPP:
-        │   ApiContextBuilder ── 拼接 metadata / RAG / graph / cross-file 上下文
         │   FimPromptBuilder  ── Qwen FIM prompt 拼装
         │   ContextTruncator  ── 行边界 + code point 完整截断
         │   ContextBudget     ── prefix/suffix/crossFile/nPredict 预算分配
         │   CrossFileContextGatherer  ── IMPORTS / SYMBOLS 模式
         │   LlamaClient       ── POST /completion (可取消, 可选 SSE 流式)
         │
-        ├── DEEPSEEK_API:
-        │   OpenAiFimClient   ── POST /beta/completions (Authorization: Bearer)
-        │
-        └── RANKING (可选):
-            LogprobsClient    ── n_predict=0 评估候选 token 概率
-            Ranker            ── 多候选排序 (logprobs / 启发式)
+        └── DEEPSEEK_API:
+            OpenAiFimClient   ── POST /beta/completions (Authorization: Bearer)
         │
         ▼
 CompletionSanitizer  ── 去特殊 token / 控制字符 / 围栏 / suffix 去重 / 行数上限
@@ -41,11 +36,12 @@ InlineCompletionSuggestion.withFlow  ── ghost text 渐进或一次性展示
 ```
 文件 PSI 树
     │
+    ├── RAG ── InMemoryVectorIndex (内存) ← EmbeddingStore (SQLite)
+    │           EmbeddingClient → CodeIndexer (增量)
+    │           (内存向量检索, SQLite 持久化与启动预热, 后台增量索引)
+    │
     ├── AST CodeGraph ── TreeSitterParser → AstExtractor → GraphBuilder
     │                     (AST 解析, 符号表, 调用/继承边)
-    │
-    ├── RAG ── EmbeddingClient → EmbeddingStore → RagRetriever
-    │           (代码向量化, SQLite 向量存储, 余弦相似度检索)
     │
     ├── CrossFileContextGatherer ── IMPORTS / SYMBOLS 模式
     │
@@ -81,7 +77,7 @@ InlineCompletionSuggestion.withFlow  ── ghost text 渐进或一次性展示
 
 - JDK 17+
 - Gradle 8.10.2 (仓库自带 wrapper)
-- IntelliJ Platform 2023.3+ (sinceBuild=233)
+- IntelliJ Platform 2023.3+ (sinceBuild=233, untilBuild=261.*)
 - 本地 llama.cpp server 或 DeepSeek API Key
 
 ## 构建
@@ -189,17 +185,10 @@ Settings → Tools → LLM Idea Completion:
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
 | 启用 RAG | ❌ | 开启后向量化索引项目代码 |
-| 自动索引 | ❌ | 项目打开时自动索引 |
+| 持续增量索引 | ❌ | 项目打开时从 SQLite 预热到内存，自动索引变化文件 |
 | Embedding 服务端口 | `8089` | 内嵌 bge-small 模型推理端口 |
 | 检索结果数 (topK) | `5` | 每次检索返回的代码块数 |
 | RAG 上下文字符上限 | `2000` | RAG 结果注入 prompt 的字符上限 |
-
-### 候选排序
-
-| 字段 | 默认值 | 说明 |
-|------|--------|------|
-| 候选数 | `1` | 每次请求并行生成候选数 (1-5, 仅 LLAMA_CPP) |
-| 启用 Logprobs 排序 | ❌ | 用 n_predict=0 评估候选概率后排序 |
 
 ## 项目结构
 
@@ -217,9 +206,6 @@ src/main/kotlin/com/llmidea/completion/
 │   ├── LlamaCompletionProvider.kt       # DebouncedInlineCompletionProvider
 │   ├── LlamaClient.kt                   # llama.cpp HTTP 客户端 (可取消)
 │   ├── OpenAiFimClient.kt               # DeepSeek API 客户端
-│   ├── LogprobsClient.kt                # token 概率评估 (n_predict=0)
-│   ├── Ranker.kt                        # 多候选排序 (logprobs / 启发式)
-│   ├── Candidate.kt                     # 候选数据模型 (text + score + source)
 │   ├── FimPromptBuilder.kt              # Qwen FIM prompt 拼装
 │   ├── CompletionSanitizer.kt           # 结果清洗 (特殊 token / 围栏 / 去重)
 │   ├── ContextBudget.kt                 # 上下文预算分配
@@ -246,11 +232,15 @@ src/main/kotlin/com/llmidea/completion/
 └── rag/
     ├── EmbeddingClient.kt               # llama.cpp /embedding HTTP 客户端
     ├── EmbeddingServerRunner.kt          # 内嵌 embedding 进程管理
-    ├── EmbeddingStore.kt                # SQLite 向量存储 (余弦相似度)
-    ├── CodeIndexer.kt                   # 项目代码索引器
+    ├── EmbeddingStore.kt                # SQLite 向量存储 (持久化 + 预热)
+    ├── InMemoryVectorIndex.kt           # 内存向量索引 (AtomicReference 按文件分片)
+    ├── CodeIndexer.kt                   # 增量代码索引器 (文件级 all-or-nothing)
+    ├── RagIndexProfile.kt               # 索引 profile (模型 + 维度 + chunker 版本)
+    ├── EmbeddingScheduler.kt            # 优先级调度 (补全 > 查询 > 索引)
+    ├── RagProjectIndexService.kt        # 项目级生命周期 (预热 / VFS 监听 / reconcile)
     ├── RagRetriever.kt                  # RAG 检索入口 (预取/缓存)
     ├── RagFormatter.kt                  # 检索结果格式化
-    └── RagAutoIndexActivity.kt          # 启动时自动索引
+    └── RagAutoIndexActivity.kt          # 启动时触发项目索引服务
 ```
 
 ## 关键特性
@@ -261,19 +251,23 @@ src/main/kotlin/com/llmidea/completion/
 
 ### 多层上下文管线
 
-从文件 PSI 树出发，经 AST 代码图、RAG 向量检索、跨文件引用收集、行边界截断，最终由 `ApiContextBuilder` 合并为完整 prompt。各层独立开关，按预算分配字符。
-
-### 候选排序
-
-支持并行生成多个候选（不同 seed），通过 `LogprobsClient` 以 `n_predict=0` 评估候选 token 概率，`Ranker` 按 logprobs 均值排序选出最优。无 logprobs 时降级为启发式评分（suffix 重叠、长度合理性、重复惩罚）。
+从文件 PSI 树出发，经 RAG 向量检索、AST 代码图、跨文件引用收集、行边界截断，最终由 `ApiContextBuilder` 合并为完整 prompt。各层独立开关，按预算分配字符。
 
 ### AST 代码图
 
 `TreeSitterParser` 通过 JNI 调用原生 tree-sitter 解析 30+ 语言，`GraphBuilder` 构建符号表与调用/继承边，`CodeGraphService` 维护项目级缓存，补全时从光标所在符号出发 BFS 遍历相关符号注入 prompt。
 
-### RAG 检索增强
+### RAG 增量索引
 
-内置 `bge-small-en-v1.5-q8_0.gguf` 嵌入模型（35MB），`EmbeddingServerRunner` 自动管理 embedding 推理进程，`CodeIndexer` 按方法边界分块，`EmbeddingStore` 用 SQLite 存储向量，`RagRetriever` 支持异步预取 + 零延迟缓存查询。
+内置 `bge-small-en-v1.5-q8_0.gguf` 嵌入模型（35MB），`EmbeddingServerRunner` 自动管理 embedding 推理进程。
+
+启动流程：项目打开 → SQLite schema 迁移 → 校验 embedding profile 和向量维度 → 加载向量到 `InMemoryVectorIndex` → 状态 READY。数据库预热不需要 embedding server。
+
+增量判断：大小 + 修改时间相同 → 完全跳过；内容 Hash 相同 → 只更新元数据；内容变化 → 按 chunk Hash 复用旧向量。
+
+补全热路径不访问 SQLite，只读 `RagRetriever` 的格式化缓存，后台 prefetch 查询 embedding 延迟 500ms，让代码补全优先进入模型。
+
+`EmbeddingScheduler` 定义优先级：本地代码补全 > RAG 查询 embedding > 批量索引 embedding。
 
 ### 结果清洗
 
@@ -297,6 +291,8 @@ src/main/kotlin/com/llmidea/completion/
 - ✅ 特殊 token / 围栏 / 控制字符 / suffix 重复全部清洗
 - ✅ 状态栏显示连接状态，熔断后自动触发不发请求
 - ✅ Tree-sitter JNI 原生解析 + 正则降级双路径
-- ✅ SQLite 向量存储 + 余弦相似度检索
-- ✅ Logprobs 候选评估 + 排序
-- ✅ 核心 FIM、清洗、HTTP、配置、状态、AST、RAG、排序组件均有自动测试
+- ✅ SQLite 向量存储 + 余弦相似度检索 + 内存预热
+- ✅ 增量索引：未修改文件跳过、chunk Hash 复用、文件级 all-or-nothing
+- ✅ 补全热路径 0 SQLite 调用
+- ✅ embedding 查询/索引优先级调度
+- ✅ 核心 FIM、清洗、HTTP、配置、状态、AST、RAG 组件均有自动测试

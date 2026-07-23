@@ -1,8 +1,8 @@
 package com.llmidea.completion.rag
 
 import com.intellij.openapi.Disposable
-import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.application.PathManager
+import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.project.Project
 import java.io.File
 import java.nio.ByteBuffer
@@ -10,11 +10,10 @@ import java.nio.ByteOrder
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.SQLException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.sqrt
 
-/**
- * 代码块数据模型,对应 SQLite 表 `code_chunks` 的一行。
- */
 data class CodeChunk(
     val id: Long? = null,
     val filePath: String,
@@ -26,310 +25,577 @@ data class CodeChunk(
     val language: String
 )
 
-/**
- * 检索结果:代码块 + 相似度分数。
- */
-data class ScoredChunk(
-    val chunk: CodeChunk,
-    val score: Float
+data class ScoredChunk(val chunk: CodeChunk, val score: Float)
+
+data class IndexedFileState(
+    val filePath: String,
+    val fileSize: Long,
+    val modifiedAt: Long,
+    val contentHash: String,
+    val language: String,
+    val indexedAt: Long = System.currentTimeMillis()
+)
+
+data class IndexWarmUpResult(
+    val success: Boolean,
+    val fileCount: Int = 0,
+    val chunkCount: Int = 0,
+    val resetForProfileChange: Boolean = false,
+    val reason: String = ""
 )
 
 /**
- * Embedding 向量存储服务(Phase 1:RAG)。
+ * Project-level persistent RAG store.
  *
- * 使用 sqlite-jdbc(自带各平台原生 SQLite)存储代码块和向量,
- * Kotlin 端做余弦相似度暴力搜索(代码索引<5万条性能足够)。
- *
- * 表结构:
- * ```sql
- * CREATE TABLE code_chunks(
- *   id INTEGER PRIMARY KEY,
- *   file_path TEXT NOT NULL,
- *   symbol TEXT,
- *   summary TEXT,
- *   code TEXT NOT NULL,
- *   embedding BLOB NOT NULL,  -- FloatArray 序列化为 little-endian float 字节
- *   dim INTEGER NOT NULL,
- *   line_start INTEGER,
- *   line_end INTEGER,
- *   language TEXT,
- *   indexed_at INTEGER
- * );
- * CREATE INDEX idx_file ON code_chunks(file_path);
- * ```
- *
- * 向量序列化:`FloatArray` → `ByteBuffer.allocate(dim * 4).order(LITTLE_ENDIAN).putFloat(...)`
- *
- * 在 `plugin.xml` 中注册为 `<applicationService>`。实现 [Disposable] 清理连接。
+ * SQLite is only used for startup warm-up and background index writes. Completion
+ * queries use [memoryIndex] directly and never fall back to database reads.
  */
-class EmbeddingStore(private val project: Project) : Disposable {
+class EmbeddingStore private constructor(
+    private val project: Project?,
+    private val databasePathOverride: String?
+) : Disposable {
+
+    constructor(project: Project) : this(project, null)
+
+    internal constructor(databasePath: String) : this(null, databasePath)
 
     private val log = logger<EmbeddingStore>()
-
-    private val dbPath: String by lazy {
-        val dir = File(PathManager.getSystemPath(), "llmidea-rag/${project.locationHash}").apply { mkdirs() }
-        File(dir, "index.db").absolutePath
-    }
+    private val dbLock = Any()
+    private val memoryIndex = InMemoryVectorIndex()
+    private val fileStates = AtomicReference<Map<String, IndexedFileState>>(emptyMap())
+    private val warmedUp = AtomicBoolean(false)
 
     @Volatile
     private var connection: Connection? = null
 
-    /** 内存缓存:全部向量(首次搜索时加载,文件变化时失效)。 */
-    @Volatile
-    private var cache: List<CachedVector>? = null
+    private val dbPath: String by lazy {
+        databasePathOverride ?: run {
+            val currentProject = requireNotNull(project)
+            val dir = File(PathManager.getSystemPath(), "llmidea-rag/${currentProject.locationHash}")
+                .apply { mkdirs() }
+            File(dir, "index.db").absolutePath
+        }
+    }
 
-    @Synchronized
+    fun warmUp(profileFingerprint: String): IndexWarmUpResult = synchronized(dbLock) {
+        try {
+            val db = conn()
+            val storedProfile = readMeta(db, PROFILE_KEY)
+            val resetForProfileChange = storedProfile != null && storedProfile != profileFingerprint
+            if (resetForProfileChange) {
+                db.createStatement().use { it.executeUpdate("DELETE FROM indexed_files") }
+                deleteMeta(db, DIMENSION_KEY)
+            }
+            if (storedProfile != profileFingerprint) writeMeta(db, PROFILE_KEY, profileFingerprint)
+
+            val states = loadFileStates(db)
+            val expectedDimension = readMeta(db, DIMENSION_KEY)?.toIntOrNull()
+            val loadedVectors = loadVectors(db, expectedDimension)
+            if (expectedDimension == null && loadedVectors.dimension != null) {
+                writeMeta(db, DIMENSION_KEY, loadedVectors.dimension.toString())
+            }
+            val entriesByFile = loadedVectors.entriesByFile
+            val invalidFiles = (states.keys - entriesByFile.keys) + loadedVectors.invalidFiles
+            for (filePath in invalidFiles) {
+                db.prepareStatement("DELETE FROM indexed_files WHERE file_path = ?").use { statement ->
+                    statement.setString(1, filePath)
+                    statement.executeUpdate()
+                }
+            }
+            val validStates = states.filterKeys(entriesByFile::containsKey)
+            memoryIndex.clear()
+            for ((filePath, entries) in entriesByFile) memoryIndex.replaceFile(filePath, entries)
+            fileStates.set(validStates)
+            warmedUp.set(true)
+            log.info(
+                "RAG index warmed: files=${validStates.size}, chunks=${memoryIndex.chunkCount()}, " +
+                    "profileReset=$resetForProfileChange"
+            )
+            IndexWarmUpResult(
+                success = true,
+                fileCount = validStates.size,
+                chunkCount = memoryIndex.chunkCount(),
+                resetForProfileChange = resetForProfileChange
+            )
+        } catch (e: Exception) {
+            memoryIndex.clear()
+            fileStates.set(emptyMap())
+            warmedUp.set(false)
+            log.warn("RAG index warm-up failed: ${e.message}")
+            IndexWarmUpResult(success = false, reason = e.message ?: "unknown error")
+        }
+    }
+
+    fun isWarmedUp(): Boolean = warmedUp.get()
+
+    fun hasData(): Boolean = warmedUp.get() && !memoryIndex.isEmpty()
+
+    fun chunkCount(): Int = memoryIndex.chunkCount()
+
+    fun fileStates(): Map<String, IndexedFileState> = fileStates.get()
+
+    fun fileState(filePath: String): IndexedFileState? = fileStates.get()[filePath]
+
+    fun fileEntries(filePath: String): List<Pair<CodeChunk, FloatArray>> =
+        memoryIndex.fileEntries(filePath)
+
+    fun search(
+        query: FloatArray,
+        topK: Int,
+        excludeFilePath: String? = null
+    ): List<ScoredChunk> = memoryIndex.search(query, topK, excludeFilePath)
+
+    fun replaceFile(
+        state: IndexedFileState,
+        entries: List<Pair<CodeChunk, FloatArray>>
+    ): Boolean {
+        if (entries.isEmpty()) return deleteByFile(state.filePath)
+        val vectorDimension = validatedDimension(entries) ?: run {
+            log.warn("EmbeddingStore rejected invalid vectors for ${state.filePath}")
+            return false
+        }
+        val committed = synchronized(dbLock) {
+            val db = try {
+                conn()
+            } catch (e: SQLException) {
+                log.warn("EmbeddingStore open failed: ${e.message}")
+                return@synchronized false
+            }
+            val storedDimension = readMeta(db, DIMENSION_KEY)?.toIntOrNull()
+            if (storedDimension != null && storedDimension != vectorDimension) {
+                log.warn(
+                    "EmbeddingStore rejected dimension $vectorDimension for ${state.filePath}; " +
+                        "active index dimension is $storedDimension"
+                )
+                return@synchronized false
+            }
+            if (storedDimension == null) writeMeta(db, DIMENSION_KEY, vectorDimension.toString())
+            val previousAutoCommit = db.autoCommit
+            try {
+                db.autoCommit = false
+                upsertFileState(db, state)
+                db.prepareStatement("DELETE FROM code_chunks WHERE file_path = ?").use { statement ->
+                    statement.setString(1, state.filePath)
+                    statement.executeUpdate()
+                }
+                db.prepareStatement(
+                    """
+                    INSERT INTO code_chunks
+                    (file_path, ordinal, symbol, summary, code, code_hash, embedding, dim,
+                     line_start, line_end, language)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """.trimIndent()
+                ).use { statement ->
+                    entries.forEachIndexed { ordinal, (chunk, vector) ->
+                        statement.setString(1, state.filePath)
+                        statement.setInt(2, ordinal)
+                        statement.setString(3, chunk.symbol)
+                        statement.setString(4, chunk.summary)
+                        statement.setString(5, chunk.code)
+                        statement.setString(6, sha256(chunk.code))
+                        statement.setBytes(7, floatArrayToBytes(vector))
+                        statement.setInt(8, vector.size)
+                        statement.setInt(9, chunk.lineStart)
+                        statement.setInt(10, chunk.lineEnd)
+                        statement.setString(11, chunk.language)
+                        statement.addBatch()
+                    }
+                    statement.executeBatch()
+                }
+                db.commit()
+                true
+            } catch (e: SQLException) {
+                try {
+                    db.rollback()
+                } catch (_: SQLException) {
+                    // Ignore rollback failure; the original error is more useful.
+                }
+                log.warn("EmbeddingStore replaceFile failed: ${e.message}")
+                false
+            } finally {
+                try {
+                    db.autoCommit = previousAutoCommit
+                } catch (_: SQLException) {
+                    // Connection will be recreated if it became unusable.
+                }
+            }
+        }
+        if (!committed) return false
+
+        memoryIndex.replaceFile(state.filePath, entries)
+        updateFileStateSnapshot(state)
+        return true
+    }
+
+    /** Compatibility entry point for callers that have not supplied a file fingerprint yet. */
+    fun replaceFile(filePath: String, entries: List<Pair<CodeChunk, FloatArray>>): Boolean {
+        val existing = fileState(filePath)
+        val state = existing ?: IndexedFileState(
+            filePath = filePath,
+            fileSize = entries.sumOf { it.first.code.length }.toLong(),
+            modifiedAt = 0L,
+            contentHash = sha256(entries.joinToString("\n") { it.first.code }),
+            language = entries.firstOrNull()?.first?.language.orEmpty()
+        )
+        return replaceFile(state, entries)
+    }
+
+    fun updateFileState(state: IndexedFileState): Boolean {
+        val updated = synchronized(dbLock) {
+            try {
+                upsertFileState(conn(), state)
+                true
+            } catch (e: SQLException) {
+                log.warn("EmbeddingStore updateFileState failed: ${e.message}")
+                false
+            }
+        }
+        if (updated) updateFileStateSnapshot(state)
+        return updated
+    }
+
+    fun deleteByFile(filePath: String): Boolean {
+        val deleted = synchronized(dbLock) {
+            try {
+                conn().prepareStatement("DELETE FROM indexed_files WHERE file_path = ?").use { statement ->
+                    statement.setString(1, filePath)
+                    statement.executeUpdate()
+                }
+                true
+            } catch (e: SQLException) {
+                log.warn("EmbeddingStore deleteByFile failed: ${e.message}")
+                false
+            }
+        }
+        if (deleted) {
+            memoryIndex.removeFile(filePath)
+            removeFileStateSnapshot(filePath)
+        }
+        return deleted
+    }
+
+    fun deleteFilesNotIn(filePaths: Set<String>) {
+        val stale = fileStates.get().keys.filterNot(filePaths::contains)
+        for (path in stale) deleteByFile(path)
+    }
+
+    fun clear() {
+        val cleared = synchronized(dbLock) {
+            try {
+                conn().createStatement().use { it.executeUpdate("DELETE FROM indexed_files") }
+                true
+            } catch (e: SQLException) {
+                log.warn("EmbeddingStore clear failed: ${e.message}")
+                false
+            }
+        }
+        if (cleared) {
+            memoryIndex.clear()
+            fileStates.set(emptyMap())
+            synchronized(dbLock) {
+                try {
+                    deleteMeta(conn(), DIMENSION_KEY)
+                } catch (e: SQLException) {
+                    log.warn("EmbeddingStore dimension reset failed: ${e.message}")
+                }
+            }
+        }
+    }
+
     private fun conn(): Connection {
         connection?.let { if (!it.isClosed) return it }
         try {
-            // DriverManager's service discovery does not cross IntelliJ plugin classloaders.
             Class.forName("org.sqlite.JDBC", true, javaClass.classLoader)
         } catch (e: ClassNotFoundException) {
             throw SQLException("SQLite JDBC driver is not available", e)
         }
-        val conn = DriverManager.getConnection("jdbc:sqlite:$dbPath")
-        initSchema(conn)
-        connection = conn
-        return conn
-    }
-
-    private fun initSchema(conn: Connection) {
-        try {
-            conn.createStatement().use { stmt ->
-                stmt.execute("""
-                    CREATE TABLE IF NOT EXISTS code_chunks(
-                        id INTEGER PRIMARY KEY,
-                        file_path TEXT NOT NULL,
-                        symbol TEXT,
-                        summary TEXT,
-                        code TEXT NOT NULL,
-                        embedding BLOB NOT NULL,
-                        dim INTEGER NOT NULL,
-                        line_start INTEGER,
-                        line_end INTEGER,
-                        language TEXT,
-                        indexed_at INTEGER
-                    )
-                """.trimIndent())
-                stmt.execute("CREATE INDEX IF NOT EXISTS idx_file ON code_chunks(file_path)")
-            }
-        } catch (e: SQLException) {
-            log.warn("EmbeddingStore initSchema failed: ${e.message}")
+        return DriverManager.getConnection("jdbc:sqlite:$dbPath").also { db ->
+            configure(db)
+            migrate(db)
+            connection = db
         }
     }
 
-    /**
-     * 存储一个代码块及其向量。
-     */
-    @Synchronized
-    fun store(chunk: CodeChunk, embedding: FloatArray) {
-        try {
-            val blob = floatArrayToBytes(embedding)
-            conn().prepareStatement("""
-                INSERT INTO code_chunks
-                (file_path, symbol, summary, code, embedding, dim, line_start, line_end, language, indexed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """.trimIndent()).use { ps ->
-                ps.setString(1, chunk.filePath)
-                ps.setString(2, chunk.symbol)
-                ps.setString(3, chunk.summary)
-                ps.setString(4, chunk.code)
-                ps.setBytes(5, blob)
-                ps.setInt(6, embedding.size)
-                ps.setInt(7, chunk.lineStart)
-                ps.setInt(8, chunk.lineEnd)
-                ps.setString(9, chunk.language)
-                ps.setLong(10, System.currentTimeMillis())
-                ps.executeUpdate()
-            }
-            cache = null // 失效缓存
-        } catch (e: SQLException) {
-            log.warn("EmbeddingStore store failed: ${e.message}")
+    private fun configure(db: Connection) {
+        db.createStatement().use { statement ->
+            statement.execute("PRAGMA foreign_keys = ON")
+            statement.execute("PRAGMA journal_mode = WAL")
+            statement.execute("PRAGMA synchronous = NORMAL")
+            statement.execute("PRAGMA busy_timeout = 5000")
         }
     }
 
-    /** Atomically replaces all indexed chunks for one file. */
-    @Synchronized
-    fun replaceFile(filePath: String, entries: List<Pair<CodeChunk, FloatArray>>) {
-        if (entries.isEmpty()) return
-        val connection = conn()
-        val previousAutoCommit = connection.autoCommit
-        try {
-            connection.autoCommit = false
-            connection.prepareStatement("DELETE FROM code_chunks WHERE file_path = ?").use { ps ->
-                ps.setString(1, filePath)
-                ps.executeUpdate()
+    private fun migrate(db: Connection) {
+        val version = db.createStatement().use { statement ->
+            statement.executeQuery("PRAGMA user_version").use { result ->
+                if (result.next()) result.getInt(1) else 0
             }
-            connection.prepareStatement(
-                """
-                INSERT INTO code_chunks
-                (file_path, symbol, summary, code, embedding, dim, line_start, line_end, language, indexed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """.trimIndent()
-            ).use { ps ->
-                for ((chunk, embedding) in entries) {
-                    ps.setString(1, chunk.filePath)
-                    ps.setString(2, chunk.symbol)
-                    ps.setString(3, chunk.summary)
-                    ps.setString(4, chunk.code)
-                    ps.setBytes(5, floatArrayToBytes(embedding))
-                    ps.setInt(6, embedding.size)
-                    ps.setInt(7, chunk.lineStart)
-                    ps.setInt(8, chunk.lineEnd)
-                    ps.setString(9, chunk.language)
-                    ps.setLong(10, System.currentTimeMillis())
-                    ps.addBatch()
+        }
+        if (version > SCHEMA_VERSION) {
+            throw SQLException("RAG index schema $version is newer than supported $SCHEMA_VERSION")
+        }
+
+        val previousAutoCommit = db.autoCommit
+        try {
+            db.autoCommit = false
+            if (tableExists(db, "code_chunks") && !columnExists(db, "code_chunks", "ordinal")) {
+                val legacyName = nextLegacyTableName(db)
+                db.createStatement().use {
+                    it.execute("ALTER TABLE code_chunks RENAME TO $legacyName")
                 }
-                ps.executeBatch()
+                log.info("Legacy RAG table preserved as $legacyName")
             }
-            connection.commit()
-            cache = null
+            createSchema(db)
+            db.createStatement().use { it.execute("PRAGMA user_version = $SCHEMA_VERSION") }
+            db.commit()
         } catch (e: SQLException) {
             try {
-                connection.rollback()
-            } catch (_: SQLException) { /* ignore */ }
-            log.warn("EmbeddingStore replaceFile failed: ${e.message}")
+                db.rollback()
+            } catch (_: SQLException) {
+                // Ignore rollback failure.
+            }
+            throw e
         } finally {
-            try {
-                connection.autoCommit = previousAutoCommit
-            } catch (_: SQLException) { /* ignore */ }
+            db.autoCommit = previousAutoCommit
         }
     }
 
-    /**
-     * 删除指定文件的所有代码块(重新索引前清理旧数据)。
-     */
-    @Synchronized
-    fun deleteByFile(filePath: String) {
-        try {
-            conn().prepareStatement("DELETE FROM code_chunks WHERE file_path = ?").use { ps ->
-                ps.setString(1, filePath)
-                ps.executeUpdate()
+    private fun createSchema(db: Connection) {
+        db.createStatement().use { statement ->
+            statement.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rag_meta(
+                    meta_key TEXT PRIMARY KEY,
+                    meta_value TEXT NOT NULL
+                )
+                """.trimIndent()
+            )
+            statement.execute(
+                """
+                CREATE TABLE IF NOT EXISTS indexed_files(
+                    file_path TEXT PRIMARY KEY,
+                    file_size INTEGER NOT NULL,
+                    modified_at INTEGER NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    language TEXT NOT NULL,
+                    indexed_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+            statement.execute(
+                """
+                CREATE TABLE IF NOT EXISTS code_chunks(
+                    id INTEGER PRIMARY KEY,
+                    file_path TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    symbol TEXT,
+                    summary TEXT,
+                    code TEXT NOT NULL,
+                    code_hash TEXT NOT NULL,
+                    embedding BLOB NOT NULL,
+                    dim INTEGER NOT NULL CHECK(dim > 0),
+                    line_start INTEGER NOT NULL,
+                    line_end INTEGER NOT NULL,
+                    language TEXT NOT NULL,
+                    UNIQUE(file_path, ordinal),
+                    FOREIGN KEY(file_path) REFERENCES indexed_files(file_path) ON DELETE CASCADE
+                )
+                """.trimIndent()
+            )
+            statement.execute("CREATE INDEX IF NOT EXISTS idx_chunks_file ON code_chunks(file_path)")
+            statement.execute("CREATE INDEX IF NOT EXISTS idx_chunks_hash ON code_chunks(code_hash)")
+        }
+    }
+
+    private fun loadFileStates(db: Connection): Map<String, IndexedFileState> {
+        val result = LinkedHashMap<String, IndexedFileState>()
+        db.createStatement().use { statement ->
+            statement.executeQuery(
+                "SELECT file_path, file_size, modified_at, content_hash, language, indexed_at FROM indexed_files"
+            ).use { rows ->
+                while (rows.next()) {
+                    val state = IndexedFileState(
+                        filePath = rows.getString("file_path"),
+                        fileSize = rows.getLong("file_size"),
+                        modifiedAt = rows.getLong("modified_at"),
+                        contentHash = rows.getString("content_hash"),
+                        language = rows.getString("language"),
+                        indexedAt = rows.getLong("indexed_at")
+                    )
+                    result[state.filePath] = state
+                }
             }
-            cache = null
-        } catch (e: SQLException) {
-            log.warn("EmbeddingStore deleteByFile failed: ${e.message}")
         }
+        return result.toMap()
     }
 
-    @Synchronized
-    fun deleteFilesNotIn(filePaths: Set<String>) {
-        val stale = mutableListOf<String>()
-        try {
-            conn().createStatement().use { statement ->
-                statement.executeQuery("SELECT DISTINCT file_path FROM code_chunks").use { result ->
-                    while (result.next()) {
-                        val path = result.getString(1)
-                        if (path !in filePaths) stale.add(path)
+    private fun loadVectors(db: Connection, expectedDimension: Int?): LoadedVectors {
+        val result = LinkedHashMap<String, MutableList<Pair<CodeChunk, FloatArray>>>()
+        val invalidFiles = mutableSetOf<String>()
+        var activeDimension = expectedDimension
+        db.createStatement().use { statement ->
+            statement.executeQuery(
+                """
+                SELECT id, file_path, symbol, summary, code, embedding, dim,
+                       line_start, line_end, language
+                FROM code_chunks
+                ORDER BY file_path, ordinal
+                """.trimIndent()
+            ).use { rows ->
+                while (rows.next()) {
+                    val filePath = rows.getString("file_path")
+                    val dimension = rows.getInt("dim")
+                    val vector = bytesToFloatArray(rows.getBytes("embedding"), dimension)
+                    if (activeDimension == null && vector.isNotEmpty()) activeDimension = dimension
+                    if (vector.isEmpty() || vector.any { !it.isFinite() } ||
+                        dimension != activeDimension || vector.all { it == 0f }) {
+                        invalidFiles.add(filePath)
+                        continue
                     }
+                    val chunk = CodeChunk(
+                        id = rows.getLong("id"),
+                        filePath = filePath,
+                        symbol = rows.getString("symbol"),
+                        summary = rows.getString("summary"),
+                        code = rows.getString("code"),
+                        lineStart = rows.getInt("line_start"),
+                        lineEnd = rows.getInt("line_end"),
+                        language = rows.getString("language")
+                    )
+                    result.getOrPut(chunk.filePath, ::mutableListOf).add(chunk to vector)
                 }
             }
-            for (path in stale) deleteByFile(path)
-        } catch (e: SQLException) {
-            log.warn("EmbeddingStore stale-file cleanup failed: ${e.message}")
+        }
+        for (filePath in invalidFiles) result.remove(filePath)
+        return LoadedVectors(result, invalidFiles, activeDimension)
+    }
+
+    private fun upsertFileState(db: Connection, state: IndexedFileState) {
+        db.prepareStatement(
+            """
+            INSERT INTO indexed_files
+            (file_path, file_size, modified_at, content_hash, language, indexed_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(file_path) DO UPDATE SET
+                file_size = excluded.file_size,
+                modified_at = excluded.modified_at,
+                content_hash = excluded.content_hash,
+                language = excluded.language,
+                indexed_at = excluded.indexed_at
+            """.trimIndent()
+        ).use { statement ->
+            statement.setString(1, state.filePath)
+            statement.setLong(2, state.fileSize)
+            statement.setLong(3, state.modifiedAt)
+            statement.setString(4, state.contentHash)
+            statement.setString(5, state.language)
+            statement.setLong(6, state.indexedAt)
+            statement.executeUpdate()
         }
     }
 
-    /**
-     * 检索与查询向量最相似的 top-k 代码块。
-     *
-     * 暴力搜索:加载全部向量到内存,Kotlin 端计算余弦相似度。
-     * 首次搜索时加载,后续搜索复用内存缓存,文件变化时失效。
-     */
-    @Synchronized
-    fun search(query: FloatArray, topK: Int): List<ScoredChunk> {
-        if (query.isEmpty() || topK <= 0) return emptyList()
-
-        val vectors = cache ?: loadAllVectors().also { cache = it }
-        if (vectors.isEmpty()) return emptyList()
-
-        val scored = vectors.map { cv ->
-            ScoredChunk(cv.chunk, cosineSimilarity(query, cv.vector))
+    private fun readMeta(db: Connection, key: String): String? {
+        return db.prepareStatement("SELECT meta_value FROM rag_meta WHERE meta_key = ?").use { statement ->
+            statement.setString(1, key)
+            statement.executeQuery().use { rows -> if (rows.next()) rows.getString(1) else null }
         }
-        return scored.sortedByDescending { it.score }.take(topK)
     }
 
-    /**
-     * 加载全部代码块和向量到内存缓存。
-     */
-    private fun loadAllVectors(): List<CachedVector> {
-        val result = mutableListOf<CachedVector>()
-        try {
-            conn().createStatement().use { stmt ->
-                stmt.executeQuery("""
-                    SELECT id, file_path, symbol, summary, code, embedding, dim,
-                           line_start, line_end, language
-                    FROM code_chunks
-                """.trimIndent()).use { rs ->
-                    while (rs.next()) {
-                        val blob = rs.getBytes("embedding")
-                        val dim = rs.getInt("dim")
-                        val vec = bytesToFloatArray(blob, dim)
-                        if (vec.isEmpty()) continue
-                        val chunk = CodeChunk(
-                            id = rs.getLong("id"),
-                            filePath = rs.getString("file_path"),
-                            symbol = rs.getString("symbol"),
-                            summary = rs.getString("summary"),
-                            code = rs.getString("code"),
-                            lineStart = rs.getInt("line_start"),
-                            lineEnd = rs.getInt("line_end"),
-                            language = rs.getString("language")
-                        )
-                        result.add(CachedVector(chunk, vec))
-                    }
-                }
+    private fun writeMeta(db: Connection, key: String, value: String) {
+        db.prepareStatement(
+            """
+            INSERT INTO rag_meta(meta_key, meta_value) VALUES (?, ?)
+            ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value
+            """.trimIndent()
+        ).use { statement ->
+            statement.setString(1, key)
+            statement.setString(2, value)
+            statement.executeUpdate()
+        }
+    }
+
+    private fun deleteMeta(db: Connection, key: String) {
+        db.prepareStatement("DELETE FROM rag_meta WHERE meta_key = ?").use { statement ->
+            statement.setString(1, key)
+            statement.executeUpdate()
+        }
+    }
+
+    private fun validatedDimension(entries: List<Pair<CodeChunk, FloatArray>>): Int? {
+        val dimension = entries.firstOrNull()?.second?.size ?: return null
+        if (dimension <= 0) return null
+        for ((_, vector) in entries) {
+            if (vector.size != dimension || vector.any { !it.isFinite() } || vector.all { it == 0f }) {
+                return null
             }
-        } catch (e: SQLException) {
-            log.warn("EmbeddingStore loadAllVectors failed: ${e.message}")
         }
-        return result
+        return dimension
     }
 
-    /**
-     * 索引中是否已有数据。
-     */
-    @Synchronized
-    fun hasData(): Boolean {
-        return try {
-            conn().createStatement().use { stmt ->
-                stmt.executeQuery("SELECT COUNT(*) FROM code_chunks").use { rs ->
-                    rs.next() && rs.getInt(1) > 0
-                }
+    private fun tableExists(db: Connection, table: String): Boolean {
+        return db.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
+        ).use { statement ->
+            statement.setString(1, table)
+            statement.executeQuery().use { it.next() }
+        }
+    }
+
+    private fun columnExists(db: Connection, table: String, column: String): Boolean {
+        db.createStatement().use { statement ->
+            statement.executeQuery("PRAGMA table_info($table)").use { rows ->
+                while (rows.next()) if (rows.getString("name") == column) return true
             }
-        } catch (e: SQLException) {
-            false
+        }
+        return false
+    }
+
+    private fun nextLegacyTableName(db: Connection): String {
+        var suffix = 1
+        while (tableExists(db, "code_chunks_legacy_v1_$suffix")) suffix++
+        return "code_chunks_legacy_v1_$suffix"
+    }
+
+    private fun updateFileStateSnapshot(state: IndexedFileState) {
+        while (true) {
+            val current = fileStates.get()
+            val updated = LinkedHashMap(current)
+            updated[state.filePath] = state
+            if (fileStates.compareAndSet(current, updated.toMap())) return
         }
     }
 
-    /**
-     * 清空全部索引。
-     */
-    @Synchronized
-    fun clear() {
-        try {
-            conn().createStatement().use { it.execute("DELETE FROM code_chunks") }
-            cache = null
-        } catch (e: SQLException) {
-            log.warn("EmbeddingStore clear failed: ${e.message}")
+    private fun removeFileStateSnapshot(filePath: String) {
+        while (true) {
+            val current = fileStates.get()
+            if (filePath !in current) return
+            val updated = LinkedHashMap(current)
+            updated.remove(filePath)
+            if (fileStates.compareAndSet(current, updated.toMap())) return
         }
     }
 
-    @Synchronized
     override fun dispose() {
-        try {
-            connection?.close()
-        } catch (_: SQLException) { /* ignore */ }
-        cache = null
+        synchronized(dbLock) {
+            try {
+                connection?.close()
+            } catch (_: SQLException) {
+                // Ignore close failure during project disposal.
+            }
+            connection = null
+        }
+        memoryIndex.clear()
+        fileStates.set(emptyMap())
+        warmedUp.set(false)
     }
 
     companion object {
+        private const val SCHEMA_VERSION = 2
+        private const val PROFILE_KEY = "embedding_profile"
+        private const val DIMENSION_KEY = "embedding_dimension"
+
         fun getInstance(project: Project): EmbeddingStore = project.getService(EmbeddingStore::class.java)
 
-        /**
-         * 计算两个向量的余弦相似度。
-         * 假设向量已 L2 归一化(llama.cpp embd_normalize=2)。
-         */
         fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
             if (a.size != b.size || a.isEmpty()) return 0f
             var dot = 0f
@@ -340,26 +606,35 @@ class EmbeddingStore(private val project: Project) : Disposable {
                 normA += a[i] * a[i]
                 normB += b[i] * b[i]
             }
-            val denom = sqrt(normA) * sqrt(normB)
-            return if (denom == 0f) 0f else dot / denom
+            val denominator = sqrt(normA) * sqrt(normB)
+            return if (denominator == 0f) 0f else dot / denominator
         }
 
-        /** FloatArray → little-endian byte[]。 */
-        internal fun floatArrayToBytes(arr: FloatArray): ByteArray {
-            val buf = ByteBuffer.allocate(arr.size * 4).order(ByteOrder.LITTLE_ENDIAN)
-            for (f in arr) buf.putFloat(f)
-            return buf.array()
+        internal fun floatArrayToBytes(values: FloatArray): ByteArray {
+            val buffer = ByteBuffer.allocate(values.size * Float.SIZE_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+            for (value in values) buffer.putFloat(value)
+            return buffer.array()
         }
 
-        /** little-endian byte[] → FloatArray。 */
-        internal fun bytesToFloatArray(bytes: ByteArray?, dim: Int): FloatArray {
-            if (bytes == null || bytes.size < dim * 4) return FloatArray(0)
-            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-            val arr = FloatArray(dim)
-            for (i in 0 until dim) arr[i] = buf.getFloat()
-            return arr
+        internal fun bytesToFloatArray(bytes: ByteArray?, dimension: Int): FloatArray {
+            if (bytes == null || dimension <= 0 || dimension > Int.MAX_VALUE / Float.SIZE_BYTES) {
+                return FloatArray(0)
+            }
+            if (bytes.size != dimension * Float.SIZE_BYTES) return FloatArray(0)
+            val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            return FloatArray(dimension) { buffer.getFloat() }
+        }
+
+        internal fun sha256(text: String): String {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(text.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
         }
     }
 
-    private data class CachedVector(val chunk: CodeChunk, val vector: FloatArray)
+    private data class LoadedVectors(
+        val entriesByFile: Map<String, List<Pair<CodeChunk, FloatArray>>>,
+        val invalidFiles: Set<String>,
+        val dimension: Int?
+    )
 }

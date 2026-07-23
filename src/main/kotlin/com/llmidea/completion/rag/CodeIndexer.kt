@@ -5,10 +5,14 @@ import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
 import com.llmidea.completion.ast.AstNode
 import com.llmidea.completion.ast.TreeSitterParser
+import com.llmidea.completion.conn.LlamaConnectionService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 
 /**
  * 代码索引器(Phase 1:RAG)。
@@ -20,7 +24,7 @@ import com.llmidea.completion.ast.TreeSitterParser
  *  - 无方法的文件按行数分块(每 50 行一块);
  *  - 跳过 >100KB 的文件;每文件最多索引 50 个块。
  *
- * 增量索引:文件变化时删除旧记录 → 重新索引。
+ * 增量索引:按文件元数据和内容哈希跳过未变化文件,并复用未变化代码块的向量。
  *
  * 通过 `Task.Backgroundable` 在后台执行,可取消,带进度指示。
  * PSI 入口不写 JUnit(通过 runIde 验证)。
@@ -37,6 +41,8 @@ object CodeIndexer {
 
     /** 无方法时按行分块的行数。 */
     private const val FALLBACK_CHUNK_LINES = 50
+    private const val EMBEDDING_READY_ATTEMPTS = 20
+    private const val EMBEDDING_READY_RETRY_MILLIS = 500L
 
     /** 支持索引的文件扩展名 → 语言 ID 映射(覆盖所有 tree-sitter 支持的语言)。 */
     private val SUPPORTED_EXTENSIONS = mapOf(
@@ -90,98 +96,193 @@ object CodeIndexer {
         project: Project,
         indicator: ProgressIndicator,
         embeddingClient: EmbeddingClient,
-        store: EmbeddingStore
+        store: EmbeddingStore,
+        force: Boolean = false
     ): Boolean {
         indicator.isIndeterminate = false
-        indicator.text = "检查 embedding 服务…"
-        when (val probe = embeddingClient.embed("code index availability probe")) {
-            is EmbeddingResponse.Ok -> Unit
-            else -> {
-                log.warn("跳过代码索引:embedding 服务不可用(${probe::class.simpleName})")
+        indicator.text = "加载代码索引…"
+        if (!store.isWarmedUp()) {
+            val warmUp = store.warmUp(RagIndexProfile.current())
+            if (!warmUp.success) {
+                log.warn("跳过代码索引:索引存储加载失败(${warmUp.reason})")
                 return false
             }
         }
 
         val files = collectSourceFiles(project)
+        currentCoroutineContext().ensureActive()
+        if (indicator.isCanceled) return false
+        store.deleteFilesNotIn(files.mapTo(mutableSetOf()) { it.path })
+        return indexFiles(project, files, indicator, embeddingClient, store, force)
+    }
+
+    /**
+     * 索引指定文件集合,不清理集合之外的索引,供 VFS 增量更新复用。
+     */
+    suspend fun indexFiles(
+        project: Project,
+        files: Collection<VirtualFile>,
+        indicator: ProgressIndicator,
+        embeddingClient: EmbeddingClient,
+        store: EmbeddingStore,
+        force: Boolean = false
+    ): Boolean {
+        indicator.isIndeterminate = false
         indicator.text = "索引代码文件(${files.size} 个)…"
         indicator.fraction = 0.0
 
-        var indexed = 0
+        var succeeded = 0
+        var allSucceeded = true
         for ((index, vfile) in files.withIndex()) {
-            if (indicator.isCanceled) break
+            currentCoroutineContext().ensureActive()
+            if (indicator.isCanceled) return false
             indicator.fraction = index.toDouble() / files.size.coerceAtLeast(1)
             indicator.text2 = vfile.path
 
             try {
-                indexFile(project, vfile, embeddingClient, store)
-                indexed++
-            } catch (e: kotlinx.coroutines.CancellationException) {
+                if (indexFile(project, vfile, indicator, embeddingClient, store, force)) {
+                    succeeded++
+                } else {
+                    if (indicator.isCanceled) return false
+                    allSucceeded = false
+                }
+            } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 log.warn("索引失败 ${vfile.path}: ${e.message}")
+                allSucceeded = false
             }
         }
-        if (!indicator.isCanceled) {
-            store.deleteFilesNotIn(files.mapTo(mutableSetOf()) { it.path })
-        }
         indicator.fraction = 1.0
-        log.info("代码索引完成:$indexed/${files.size} 个文件")
-        return !indicator.isCanceled
+        log.info("代码索引完成:$succeeded/${files.size} 个文件")
+        return allSucceeded
     }
 
     /**
-     * 索引单个文件:分块 → embedding → 存储。
-     * 先删除该文件的旧索引,再重新索引。
+     * 索引单个文件。只有全部新代码块都取得向量后才原子替换旧索引。
      */
     private suspend fun indexFile(
         project: Project,
         vfile: VirtualFile,
+        indicator: ProgressIndicator,
         embeddingClient: EmbeddingClient,
-        store: EmbeddingStore
-    ) {
-        val languageId = languageIdFor(vfile) ?: return
+        store: EmbeddingStore,
+        force: Boolean
+    ): Boolean {
+        val languageId = languageIdFor(vfile) ?: return true
+        val filePath = vfile.path
         if (vfile.length > MAX_FILE_BYTES) {
-            store.deleteByFile(vfile.path)
-            return
+            return store.deleteByFile(filePath)
         }
 
-        val psiFile = com.intellij.openapi.application.ReadAction.compute<PsiFile?, Throwable> {
-            PsiManager.getInstance(project).findFile(vfile)
-        } ?: return
-        val source = com.intellij.openapi.application.ReadAction.compute<String, Throwable> {
-            psiFile.text
-        } ?: return
+        val fileSize = vfile.length
+        val modifiedAt = vfile.timeStamp
+        val previousState = store.fileState(filePath)
+        if (!shouldReadFile(previousState, fileSize, modifiedAt, force)) {
+            return true
+        }
+
+        val source = com.intellij.openapi.application.ReadAction.compute<String?, Throwable> {
+            PsiManager.getInstance(project).findFile(vfile)?.text
+        } ?: return false
         if (source.isBlank()) {
-            store.deleteByFile(vfile.path)
-            return
+            return store.deleteByFile(filePath)
         }
 
-        // 分块
-        val chunks = chunkFile(source, vfile.path, languageId)
+        val contentHash = EmbeddingStore.sha256(source)
+        val state = IndexedFileState(
+            filePath = filePath,
+            fileSize = fileSize,
+            modifiedAt = modifiedAt,
+            contentHash = contentHash,
+            language = languageId
+        )
+        if (!force && previousState?.contentHash == contentHash) {
+            currentCoroutineContext().ensureActive()
+            if (indicator.isCanceled) return false
+            return store.updateFileState(state)
+        }
+
+        currentCoroutineContext().ensureActive()
+        if (indicator.isCanceled) return false
+        val chunks = chunkFile(source, filePath, languageId).take(MAX_CHUNKS_PER_FILE)
         if (chunks.isEmpty()) {
-            store.deleteByFile(vfile.path)
-            return
+            return store.deleteByFile(filePath)
         }
 
-        // 逐块 embedding + 存储(最多 MAX_CHUNKS_PER_FILE 个块)
-        val embedded = mutableListOf<Pair<CodeChunk, FloatArray>>()
-        var failedChunks = 0
-        for (chunk in chunks.take(MAX_CHUNKS_PER_FILE)) {
-            val resp = embeddingClient.embed(chunk.code)
-            when (resp) {
-                is EmbeddingResponse.Ok -> embedded.add(chunk to resp.embedding)
+        val vectors = if (force) {
+            MutableList<FloatArray?>(chunks.size) { null }
+        } else {
+            selectReusableChunkVectors(chunks, store.fileEntries(filePath)).toMutableList()
+        }
+        if (vectors.any { it == null } && !LlamaConnectionService.instance.ensureEmbeddingServer()) {
+            log.warn("$filePath:embedding server 不可用,保留旧索引")
+            return false
+        }
+        for (index in chunks.indices) {
+            currentCoroutineContext().ensureActive()
+            if (indicator.isCanceled) return false
+            if (vectors[index] != null) continue
+
+            when (val response = embedForIndex(embeddingClient, chunks[index].code)) {
+                is EmbeddingResponse.Ok -> vectors[index] = response.embedding
                 is EmbeddingResponse.Empty, is EmbeddingResponse.HttpError,
                 is EmbeddingResponse.ProtocolError, is EmbeddingResponse.ConnectError -> {
-                    failedChunks++
-                    continue
+                    log.warn("$filePath:代码块 $index embedding 失败(${response::class.simpleName})")
+                    return false
                 }
             }
         }
-        if (failedChunks > 0) {
-            log.warn("${vfile.path}: $failedChunks 个代码块 embedding 失败")
+
+        val entries = assembleCompleteFileEntries(chunks, vectors) ?: return false
+        currentCoroutineContext().ensureActive()
+        if (indicator.isCanceled) return false
+        return store.replaceFile(state, entries)
+    }
+
+    private suspend fun embedForIndex(client: EmbeddingClient, text: String): EmbeddingResponse {
+        var response: EmbeddingResponse = EmbeddingResponse.ConnectError("not attempted")
+        repeat(EMBEDDING_READY_ATTEMPTS) { attempt ->
+            currentCoroutineContext().ensureActive()
+            val currentResponse = EmbeddingScheduler.instance.runIndex { client.embed(text) }
+            response = currentResponse
+            val retryable = currentResponse is EmbeddingResponse.ConnectError ||
+                currentResponse is EmbeddingResponse.HttpError && currentResponse.code == 503
+            if (!retryable || attempt == EMBEDDING_READY_ATTEMPTS - 1) return currentResponse
+            delay(EMBEDDING_READY_RETRY_MILLIS)
         }
-        // Embedding 服务暂时不可用时保留旧索引，避免一次失败清空可用数据。
-        if (embedded.isNotEmpty()) store.replaceFile(vfile.path, embedded)
+        return response
+    }
+
+    /** 按代码哈希为新块选择可复用的旧向量,未命中的位置为 null。 */
+    internal fun selectReusableChunkVectors(
+        chunks: List<CodeChunk>,
+        previousEntries: List<Pair<CodeChunk, FloatArray>>
+    ): List<FloatArray?> {
+        val vectorsByHash = HashMap<String, FloatArray>(previousEntries.size)
+        for ((chunk, vector) in previousEntries) {
+            vectorsByHash.putIfAbsent(EmbeddingStore.sha256(chunk.code), vector)
+        }
+        return chunks.map { vectorsByHash[EmbeddingStore.sha256(it.code)] }
+    }
+
+    /** 仅在每个代码块都有向量时组装最终结果,防止提交部分文件。 */
+    internal fun assembleCompleteFileEntries(
+        chunks: List<CodeChunk>,
+        vectors: List<FloatArray?>
+    ): List<Pair<CodeChunk, FloatArray>>? {
+        if (chunks.size != vectors.size || vectors.any { it == null }) return null
+        return chunks.indices.map { index -> chunks[index] to requireNotNull(vectors[index]) }
+    }
+
+    internal fun shouldReadFile(
+        previousState: IndexedFileState?,
+        fileSize: Long,
+        modifiedAt: Long,
+        force: Boolean
+    ): Boolean {
+        if (force || previousState == null) return true
+        return previousState.fileSize != fileSize || previousState.modifiedAt != modifiedAt
     }
 
     /**
@@ -243,43 +344,24 @@ object CodeIndexer {
 
     /**
      * 收集项目中所有可索引的源文件。
-     * 在读锁内遍历 VFS(ProjectFileIndex.isExcluded 需要读锁)。
-     * 排除库文件和 .class 文件。
+     * ProjectFileIndex 只遍历 content roots,自动跳过 excluded/build/library 目录。
      */
     private fun collectSourceFiles(project: Project): List<VirtualFile> {
         val result = mutableListOf<VirtualFile>()
-        val baseDir = project.baseDir ?: return result
         val fileIndex = ProjectFileIndex.getInstance(project)
 
-        // 在读锁内遍历 VFS(ProjectFileIndex 的 isExcluded 需要读锁)
         com.intellij.openapi.application.ReadAction.run<Throwable> {
-            com.intellij.openapi.vfs.VfsUtilCore.iterateChildrenRecursively(
-                baseDir,
-                { file ->
-                    // 过滤器:目录或支持的源文件扩展名
-                    file.isDirectory || SUPPORTED_EXTENSIONS.keys.any { file.name.endsWith(it) }
-                }
-            ) { file ->
-                if (!file.isDirectory && !file.name.endsWith(".class")) {
-                    // 跳过 excluded 文件(如 build/、.gradle/ 等)
-                    val excluded = try {
-                        fileIndex.isExcluded(file)
-                    } catch (_: Exception) {
-                        false // isExcluded 出错时不排除,保守处理
-                    }
-                    val ext = SUPPORTED_EXTENSIONS.keys.find { file.name.endsWith(it) }
-                    if (ext != null && !excluded) {
-                        result.add(file)
-                    }
-                }
-                true // 继续遍历
+            fileIndex.iterateContent { file ->
+                if (!file.isDirectory && languageIdFor(file) != null) result.add(file)
+                true
             }
         }
         return result
     }
 
     private fun languageIdFor(vfile: VirtualFile): String? {
-        val ext = SUPPORTED_EXTENSIONS.entries.find { vfile.name.endsWith(it.key) }
+        val fileName = vfile.name.lowercase()
+        val ext = SUPPORTED_EXTENSIONS.entries.find { fileName.endsWith(it.key) }
         return ext?.value
     }
 }

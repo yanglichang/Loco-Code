@@ -119,93 +119,6 @@ class OpenAiFimClient(
     }
 
     /**
-     * 多候选 FIM 补全(Phase 2)。
-     *
-     * 利用 OpenAI completions API 的 `n` 参数,一次请求返回多个 choices,
-     * 零额外延迟。适用于 DeepSeek API 后端的多候选生成。
-     *
-     * @param n 候选数量(>1)
-     * @return 所有非空候选文本列表,可能为空(服务器返回空或全部 choices 空)
-     */
-    suspend fun completeMulti(
-        prefix: String,
-        suffix: String,
-        params: CompletionCallParams,
-        apiKey: String,
-        apiBaseUrl: String,
-        apiModel: String,
-        n: Int
-    ): List<LlamaResponse> {
-        val url = apiBaseUrl.trimEnd('/') + "/beta/completions"
-
-        val req = FimCompletionRequest(
-            model = apiModel,
-            prompt = prefix,
-            suffix = suffix,
-            max_tokens = params.nPredict,
-            temperature = params.temperature,
-            stop = params.stopTokens.ifEmpty { null },
-            stream = false,
-            n = n
-        )
-        val body = gson.toJson(req)
-
-        val httpReq = try {
-            HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .timeout(Duration.ofSeconds(30))
-                .header("Content-Type", "application/json")
-                .header("Authorization", "Bearer $apiKey")
-                .POST(HttpRequest.BodyPublishers.ofString(body))
-                .build()
-        } catch (e: Exception) {
-            log.warn("DeepSeek FIM multi build request failed: ${e.message}")
-            return listOf(LlamaResponse.ProtocolError("非法请求: ${e.message}"))
-        }
-
-        val future: CompletableFuture<HttpResponse<String>> = try {
-            httpClient.sendAsync(httpReq, HttpResponse.BodyHandlers.ofString())
-        } catch (e: Exception) {
-            log.warn("DeepSeek FIM multi send failed: ${e.message}")
-            return listOf(LlamaResponse.ConnectError(e.message ?: "send failed"))
-        }
-
-        val resp = try {
-            awaitCancellable(future)
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            future.cancel(true)
-            throw e
-        } catch (e: HttpTimeoutException) {
-            log.warn("DeepSeek FIM multi timeout: ${e.message}")
-            return listOf(LlamaResponse.ConnectError("timeout: ${e.message}"))
-        } catch (e: java.net.ConnectException) {
-            log.warn("DeepSeek FIM multi connect failed: ${e.message}")
-            return listOf(LlamaResponse.ConnectError("connect: ${e.message}"))
-        } catch (e: Exception) {
-            log.warn("DeepSeek FIM multi failed: ${e.message}")
-            return listOf(LlamaResponse.ConnectError(e.message ?: "request failed"))
-        }
-
-        if (resp.statusCode() != 200) {
-            log.warn("DeepSeek FIM multi HTTP ${resp.statusCode()}")
-            return listOf(LlamaResponse.HttpError(resp.statusCode(), resp.body()))
-        }
-
-        val parsed = try {
-            gson.fromJson(resp.body(), FimCompletionResponse::class.java)
-        } catch (e: Exception) {
-            log.warn("DeepSeek FIM multi parse failed: ${e.message}")
-            return listOf(LlamaResponse.ProtocolError("解析失败: ${e.message}"))
-        }
-
-        val results = parsed?.choices
-            ?.mapNotNull { it.text?.takeIf(String::isNotBlank) }
-            ?.map { LlamaResponse.Ok(it) }
-            .orEmpty()
-        return if (results.isEmpty()) listOf(LlamaResponse.Empty) else results
-    }
-
-    /**
      * 探活:GET `{apiBaseUrl}/models`,带 auth header,200 即健康。
      * @return true 表示服务可达且 API key 有效。
      */
@@ -263,11 +176,7 @@ class OpenAiFimClient(
         val max_tokens: Int,
         val temperature: Double,
         val stop: List<String>?,
-        val stream: Boolean,
-        /** 候选数量(Phase 2):>1 时 API 返回 n 个 choices,用于多候选生成。 */
-        val n: Int = 1,
-        /** 返回每个 token 的 logprobs(Phase 2):null=不返回。 */
-        val logprobs: Int? = null
+        val stream: Boolean
     )
 
     /** OpenAI completions 兼容的响应体。 */
@@ -275,12 +184,7 @@ class OpenAiFimClient(
         val choices: List<Choice>? = null
     ) {
         data class Choice(
-            val text: String? = null,
-            val logprobs: ChoiceLogprobs? = null
-        )
-        data class ChoiceLogprobs(
-            val tokens: List<String>? = null,
-            val token_logprobs: List<Double>? = null
+            val text: String? = null
         )
     }
 

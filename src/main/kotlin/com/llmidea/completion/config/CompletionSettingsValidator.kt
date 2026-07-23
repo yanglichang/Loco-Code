@@ -43,11 +43,7 @@ object CompletionSettingsValidator {
         embeddingModel: String,
         autoIndex: Boolean,
         embeddingPort: String,
-        autoStartEmbedding: Boolean,
-        multiCandidateEnabled: Boolean,
-        numCandidates: String,
-        rankerEnabled: Boolean,
-        rankerByLogprobs: Boolean
+        autoStartEmbedding: Boolean
     ): ValidatedSettings {
         val url = serverUrl.trim()
         if (url.isEmpty()) {
@@ -227,18 +223,6 @@ object CompletionSettingsValidator {
             )
         }
 
-        // Phase 2:多候选数量校验。
-        val numCandidatesVal = numCandidates.trim().toIntOrNull()
-            ?: throw ConfigurationException("候选数量必须是整数")
-        if (numCandidatesVal < CompletionSettings.MIN_NUM_CANDIDATES ||
-            numCandidatesVal > CompletionSettings.MAX_NUM_CANDIDATES
-        ) {
-            throw ConfigurationException(
-                "候选数量必须在 ${CompletionSettings.MIN_NUM_CANDIDATES}~" +
-                    "${CompletionSettings.MAX_NUM_CANDIDATES} 之间"
-            )
-        }
-
         return ValidatedSettings(
             serverUrl = url,
             temperature = temp,
@@ -266,11 +250,7 @@ object CompletionSettingsValidator {
             embeddingModel = embeddingModelVal,
             autoIndex = autoIndex,
             embeddingPort = embeddingPortVal,
-            autoStartEmbedding = autoStartEmbedding,
-            multiCandidateEnabled = multiCandidateEnabled,
-            numCandidates = numCandidatesVal,
-            rankerEnabled = rankerEnabled,
-            rankerByLogprobs = rankerByLogprobs
+            autoStartEmbedding = autoStartEmbedding
         )
     }
 }
@@ -305,9 +285,5 @@ data class ValidatedSettings(
     val embeddingModel: String,
     val autoIndex: Boolean,
     val embeddingPort: Int,
-    val autoStartEmbedding: Boolean,
-    val multiCandidateEnabled: Boolean,
-    val numCandidates: Int,
-    val rankerEnabled: Boolean,
-    val rankerByLogprobs: Boolean
+    val autoStartEmbedding: Boolean
 )

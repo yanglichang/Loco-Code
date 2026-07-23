@@ -1,5 +1,6 @@
 package com.llmidea.completion.completion
 
+import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
@@ -34,6 +35,8 @@ object CrossFileContextGatherer {
      *                     [CompletionSettings.IMPORTS_CROSS_FILE_MODE] /
      *                     [CompletionSettings.SYMBOLS_CROSS_FILE_MODE]
      * @param maxChars     跨文件上下文最大字符数(已扣过预算)
+     * 调用方不需要持有读锁;本方法只在访问 PSI 时短暂获取读锁。
+     *
      * @return 格式化的跨文件上下文文本;mode=NONE 或无可用内容时返回空串
      */
     fun gather(
@@ -43,10 +46,13 @@ object CrossFileContextGatherer {
         maxChars: Int
     ): String {
         if (psiFile == null || maxChars <= 0) return ""
-        return when (mode) {
-            CompletionSettings.IMPORTS_CROSS_FILE_MODE -> gatherImports(psiFile, maxChars)
-            CompletionSettings.SYMBOLS_CROSS_FILE_MODE -> gatherSymbols(psiFile, offset, maxChars)
-            else -> ""
+        return ReadAction.compute<String, RuntimeException> {
+            if (!psiFile.isValid) return@compute ""
+            when (mode) {
+                CompletionSettings.IMPORTS_CROSS_FILE_MODE -> gatherImports(psiFile, maxChars)
+                CompletionSettings.SYMBOLS_CROSS_FILE_MODE -> gatherSymbols(psiFile, offset, maxChars)
+                else -> ""
+            }
         }
     }
 
@@ -113,7 +119,7 @@ object CrossFileContextGatherer {
         var depth = 0
         while (current != null && depth < 5) {
             val r = current.references
-            if (r != null && r.isNotEmpty()) {
+            if (r.isNotEmpty()) {
                 refs = r
                 break
             }

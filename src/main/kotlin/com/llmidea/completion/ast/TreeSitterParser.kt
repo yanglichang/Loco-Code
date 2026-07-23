@@ -91,7 +91,7 @@ object TreeSitterParser {
     fun parse(psiFile: PsiFile?, languageId: String): List<AstNode> {
         if (psiFile == null) return emptyList()
 
-        // 获取文件文本(在读锁内,调用方 getSuggestionDebounced 已持锁)
+        // 只在复制 PSI 文本时持有读锁,解析在锁外进行。
         val source = try {
             ReadAction.compute<String, Throwable> { psiFile.text }
         } catch (e: Exception) {

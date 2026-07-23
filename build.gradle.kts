@@ -50,7 +50,8 @@ intellijPlatform {
         ideaVersion {
             // 233 = 2023.3 平台;Inline Completion API 自 2023.3 起才存在
             sinceBuild = provider { "233" }
-            untilBuild = provider { null }
+            // 已检查 261 的兼容层;避免未经验证的新平台继续安装后静默失效。
+            untilBuild = provider { "261.*" }
         }
     }
 }

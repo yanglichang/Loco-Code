@@ -1,7 +1,7 @@
 # LLM Idea Completion
 
 A JetBrains IDE inline code completion plugin powered by local llama.cpp inference or DeepSeek API.
-Displays gray ghost text at the editor cursor, supporting multiple backends, streaming output, cross-file context, AST code graph, RAG retrieval-augmented generation, and candidate re-ranking.
+Displays gray ghost text at the editor cursor, supporting multiple backends, streaming output, cross-file context, AST code graph, and incremental RAG indexing.
 
 ## Architecture
 
@@ -15,19 +15,14 @@ LlamaCompletionProvider  ── debounce + cancel + document version check
 LlamaConnectionService  ── state machine / circuit breaker / backend routing
         │
         ├── LLAMA_CPP:
-        │   ApiContextBuilder ── assemble metadata / RAG / graph / cross-file context
         │   FimPromptBuilder  ── Qwen FIM prompt (prefix/suffix/middle)
         │   ContextTruncator  ── line-boundary + code-point-aware truncation
         │   ContextBudget     ── prefix/suffix/crossFile/nPredict budget allocation
         │   CrossFileContextGatherer  ── IMPORTS / SYMBOLS modes
         │   LlamaClient       ── POST /completion (cancellable, optional SSE streaming)
         │
-        ├── DEEPSEEK_API:
-        │   OpenAiFimClient   ── POST /beta/completions (Authorization: Bearer)
-        │
-        └── RANKING (optional):
-            LogprobsClient    ── n_predict=0 token probability evaluation
-            Ranker            ── multi-candidate sorting (logprobs / heuristic)
+        └── DEEPSEEK_API:
+            OpenAiFimClient   ── POST /beta/completions (Authorization: Bearer)
         │
         ▼
 CompletionSanitizer  ── strip special tokens / control chars / fences / suffix dedup / line cap
@@ -41,11 +36,12 @@ InlineCompletionSuggestion.withFlow  ── progressive or one-shot ghost text
 ```
 File PSI tree
     │
+    ├── RAG ── InMemoryVectorIndex (memory) ← EmbeddingStore (SQLite)
+    │           EmbeddingClient → CodeIndexer (incremental)
+    │           (in-memory vector search, SQLite persistence & warm-up, background incremental indexing)
+    │
     ├── AST CodeGraph ── TreeSitterParser → AstExtractor → GraphBuilder
     │                     (AST parsing, symbol table, call/inheritance edges)
-    │
-    ├── RAG ── EmbeddingClient → EmbeddingStore → RagRetriever
-    │           (code vectorization, SQLite vector store, cosine similarity search)
     │
     ├── CrossFileContextGatherer ── IMPORTS / SYMBOLS modes
     │
@@ -77,16 +73,22 @@ File PSI tree
 .\gradlew.bat buildPlugin   # package ZIP to build/distributions/
 ```
 
-Requirements: JDK 17, Gradle 8.10.2 (wrapper included), IntelliJ Platform 2023.3+.
+Requirements: JDK 17, Gradle 8.10.2 (wrapper included), IntelliJ Platform 2023.3+ (sinceBuild=233, untilBuild=261.*).
 
 ## Key Features
 
 - **Dual backend**: Local llama.cpp or cloud DeepSeek API
 - **Cancellable HTTP**: `sendAsync` + `suspendCancellableCoroutine`, old requests cancel immediately
-- **Multi-layer context pipeline**: AST code graph, RAG vector search, cross-file references, line-boundary truncation, all merged into a single prompt
+- **Multi-layer context pipeline**: RAG vector search, AST code graph, cross-file references, line-boundary truncation, all merged into a single prompt
 - **AST code graph**: Tree-sitter JNI parsing for 30+ languages, builds symbol tables with call/inheritance edges, BFS traversal from cursor symbol
-- **RAG retrieval**: Built-in bge-small embedding model (35MB), SQLite vector store, async prefetch with zero-latency cache lookup
-- **Candidate ranking**: Parallel multi-candidate generation, logprobs evaluation (`n_predict=0`), average log-probability sorting, heuristic fallback
+- **Incremental RAG indexing**:
+  - Project open → SQLite schema migration → profile validation → warm up in-memory index → READY
+  - Zero embedding requests for unchanged files (by size + mtime + content hash)
+  - Chunk-level vector reuse: unchanged code blocks keep old embeddings
+  - File-level all-or-nothing: failed chunks preserve the old file index
+  - Hot completion path: zero SQLite calls, reads pre-formatted cache
+  - Background prefetch delayed by 500ms, prioritized below completion
+  - Priority: completion > RAG query > bulk indexing
 - **Result sanitization**: Removes special tokens, code fences, control chars, suffix duplicates
 - **Configuration validation**: Full field validation, auto-normalization of corrupted state
 - **Circuit breaker**: 3 consecutive failures → exponential backoff (2s → 60s)
@@ -112,8 +114,8 @@ Tools → LLM Idea Completion:
 | Cross-file context | `NONE` | NONE / IMPORTS / SYMBOLS |
 | Enable code graph | ❌ | AST-based symbol call graph |
 | Enable RAG | ❌ | Vector index project code |
-| Enable logprobs ranking | ❌ | n_predict=0 candidate evaluation |
-| Candidates per request | `1` | Parallel candidates (1-5, LLAMA_CPP only) |
+| Incremental auto-index | ❌ | Warm up from SQLite on open, auto-index changes |
+| Enable streaming | ❌ | SSE progressive ghost text |
 
 ## Project Structure
 
@@ -130,9 +132,6 @@ src/main/kotlin/com/llmidea/completion/
 │   ├── LlamaCompletionProvider.kt
 │   ├── LlamaClient.kt
 │   ├── OpenAiFimClient.kt
-│   ├── LogprobsClient.kt            # Token probability evaluation (n_predict=0)
-│   ├── Ranker.kt                    # Multi-candidate ranking
-│   ├── Candidate.kt                 # Candidate data model (text + score + source)
 │   ├── FimPromptBuilder.kt
 │   ├── CompletionSanitizer.kt
 │   ├── ContextBudget.kt
@@ -159,9 +158,43 @@ src/main/kotlin/com/llmidea/completion/
 └── rag/
     ├── EmbeddingClient.kt           # llama.cpp /embedding HTTP client
     ├── EmbeddingServerRunner.kt     # Embedded embedding process manager
-    ├── EmbeddingStore.kt            # SQLite vector store (cosine similarity)
-    ├── CodeIndexer.kt               # Project code indexer
+    ├── EmbeddingStore.kt            # SQLite vector store (persistence + warm-up)
+    ├── InMemoryVectorIndex.kt       # In-memory vector index (AtomicReference, per-file shards)
+    ├── CodeIndexer.kt               # Incremental code indexer (file-level all-or-nothing)
+    ├── RagIndexProfile.kt           # Index profile (model + dimension + chunker version)
+    ├── EmbeddingScheduler.kt        # Priority scheduler (completion > query > index)
+    ├── RagProjectIndexService.kt    # Project lifecycle (warm-up / VFS listener / reconcile)
     ├── RagRetriever.kt              # RAG retrieval entry (prefetch/cache)
     ├── RagFormatter.kt              # Retrieval result formatter
-    └── RagAutoIndexActivity.kt      # Auto-index on startup
+    └── RagAutoIndexActivity.kt      # Trigger project index service on startup
 ```
+
+## Model Selection
+
+### Local (llama.cpp)
+
+| Model | Use | Notes |
+|-------|-----|-------|
+| **Qwen2.5-Coder-7B Base** (Q4_K_M, ~4.4GB) | Default | Native FIM training, clean inline completions |
+| Qwen2.5-Coder-7B-Instruct | Alternative | FIM tokens work but SFT tends to add more comments |
+
+### Cloud (DeepSeek API)
+
+| Model | Price (input/output, per million tokens) | Notes |
+|-------|------------------------------------------|-------|
+| `deepseek-v4-flash` | $0.14 / $0.28 | Cheap, sufficient for completion |
+| `deepseek-v4-pro` | $0.435 / $0.87 | 3x price, stronger reasoning |
+
+## Connection Status
+
+IDE status bar widget:
+
+| Icon | State | Meaning |
+|------|-------|---------|
+| `Llama …` | UNKNOWN | Initial / not probed |
+| `Llama ⟳` | CONNECTING | Probing |
+| `Llama ✓` | READY | Server available |
+| `Llama ✗` | OFFLINE | Unreachable / timeout |
+| `Llama ⚠` | ERROR | Protocol error / HTTP 5xx |
+
+Circuit breaker: 3 consecutive failures → exponential backoff (2s → 60s). Click to reset or open settings.

@@ -10,6 +10,7 @@
     ]]></description>
 
     <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.lang</depends>
 
     <extensions defaultExtensionNs="com.intellij">
         <!-- 应用级服务:统一持有 LlamaClient、连接状态机和熔断/退避。 -->
@@ -24,11 +25,15 @@
         <!-- Phase 1:RAG 向量存储服务(SQLite + Kotlin 余弦相似度) -->
         <projectService
             serviceImplementation="com.llmidea.completion.rag.EmbeddingStore"/>
+        <projectService
+            serviceImplementation="com.llmidea.completion.rag.RagProjectIndexService"/>
         <postStartupActivity
             implementation="com.llmidea.completion.rag.RagAutoIndexActivity"/>
         <!-- Phase 1:Embedding server 启停器(内置 bge-small GGUF 模型) -->
         <applicationService
             serviceImplementation="com.llmidea.completion.rag.EmbeddingServerRunner"/>
+        <applicationService
+            serviceImplementation="com.llmidea.completion.rag.EmbeddingScheduler"/>
         <applicationConfigurable
             parentId="tools"
             instance="com.llmidea.completion.config.CompletionConfigurable"
@@ -39,6 +44,7 @@
              id 必须与 LlamaCompletionProvider.id 一致 -->
         <inline.completion.provider
             id="com.llmidea.completion.completion.LlamaCompletionProvider"
+            order="first"
             implementation="com.llmidea.completion.completion.LlamaCompletionProvider"/>
 
         <!-- 手动补全失败提示用,2023.3 起用 notificationGroup 扩展点注册。 -->
