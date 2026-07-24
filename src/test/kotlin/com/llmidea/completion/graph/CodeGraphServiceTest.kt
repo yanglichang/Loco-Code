@@ -1,6 +1,7 @@
 package com.llmidea.completion.graph
 
 import com.llmidea.completion.ast.SourceRange
+import com.llmidea.completion.rag.PersistentGraphFile
 import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -46,4 +47,32 @@ class CodeGraphServiceTest {
             service.dispose()
         }
     }
+
+    @Test
+    fun `persistent refresh replaces stale live overlay`() {
+        val service = CodeGraphService()
+        try {
+            val stale = graphWithRelation("Current.old", "Old.target")
+            val current = graphWithRelation("Current.new", "New.target")
+            service.cacheGraph("Current.kt", 1L, stale)
+
+            service.loadPersistentGraphs(
+                mapOf("Current.kt" to PersistentGraphFile("new-hash", current))
+            )
+            val result = service.relatedSymbolsCached("Current.kt", 1, 1000)
+
+            assertTrue(result.context.contains("New.target"))
+            assertFalse(result.context.contains("Old.target"))
+        } finally {
+            service.dispose()
+        }
+    }
+
+    private fun graphWithRelation(from: String, to: String): CodeGraph = CodeGraph(
+        symbols = mapOf(
+            from to GraphSymbol(from, "method", "Current.kt", SourceRange(0, 4)),
+            to to GraphSymbol(to, "method", "${to.substringBefore('.')}.kt", SourceRange(0, 4))
+        ),
+        edges = listOf(GraphEdge(from, to, EdgeKind.CALL))
+    )
 }

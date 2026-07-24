@@ -41,6 +41,8 @@ class CompletionConfigurable : Configurable {
     private lateinit var responseProfileCombo: ComboBox<String>
     private lateinit var projectContextCheck: JBCheckBox
     private lateinit var projectContextHint: JBLabel
+    private lateinit var projectCacheButton: JButton
+    private lateinit var projectCacheStatusLabel: JBLabel
     private lateinit var testConnectionButton: JButton
     private lateinit var testStatusLabel: JBLabel
 
@@ -108,6 +110,8 @@ class CompletionConfigurable : Configurable {
             .addLabeledComponent("响应偏好", responseProfileCombo)
             .addComponent(projectContextCheck)
             .addComponent(projectContextHint)
+            .addLabeledComponent("", projectCacheButton)
+            .addComponent(projectCacheStatusLabel)
             .panel
 
         localAdvancedPanel = FormBuilder.createFormBuilder()
@@ -147,12 +151,8 @@ class CompletionConfigurable : Configurable {
             }
         }
 
-        val repairIndexButton = JButton("修复项目索引").apply {
-            addActionListener { runRepairIndex(this) }
-        }
         diagnosticsPanel = FormBuilder.createFormBuilder()
-            .addComponent(JBLabel("仅在连接或项目理解异常时使用。"))
-            .addLabeledComponent("", repairIndexButton)
+            .addComponent(JBLabel("补全调用详情记录在 IDE 日志中，不包含代码正文和 API Key。"))
             .panel
             .apply { isVisible = false }
         val diagnosticsToggle = JBCheckBox("诊断与修复", false).apply {
@@ -194,6 +194,10 @@ class CompletionConfigurable : Configurable {
         }
         projectContextCheck = JBCheckBox("使用项目上下文（推荐）", currentProjectContextEnabled())
         projectContextHint = JBLabel("自动理解当前项目中的相关代码。")
+        projectCacheStatusLabel = JBLabel("构建后将自动增量更新。")
+        projectCacheButton = JButton("构建项目缓存").apply {
+            addActionListener { runBuildProjectCache(this) }
+        }
 
         serverUrlField = JBTextField(settings.serverUrl, 30)
         apiBaseUrlField = JBTextField(settings.apiBaseUrl)
@@ -225,8 +229,7 @@ class CompletionConfigurable : Configurable {
         crossFileContextCombo = ComboBox(
             arrayOf(
                 CompletionSettings.NONE_CROSS_FILE_MODE,
-                CompletionSettings.IMPORTS_CROSS_FILE_MODE,
-                CompletionSettings.SYMBOLS_CROSS_FILE_MODE
+                CompletionSettings.IMPORTS_CROSS_FILE_MODE
             )
         ).apply {
             selectedItem = settings.crossFileContext
@@ -422,10 +425,10 @@ class CompletionConfigurable : Configurable {
         }.queue()
     }
 
-    private fun runRepairIndex(button: JButton) {
+    private fun runBuildProjectCache(button: JButton) {
         val openProjects = com.intellij.openapi.project.ProjectManager.getInstance().openProjects
         if (openProjects.isEmpty()) {
-            testStatusLabel.text = "没有打开的项目"
+            projectCacheStatusLabel.text = "没有打开的项目"
             return
         }
         val project = if (openProjects.size == 1) {
@@ -434,8 +437,8 @@ class CompletionConfigurable : Configurable {
             val choices = openProjects.map { "${it.name}  (${it.basePath ?: it.locationHash})" }
             val selected = JOptionPane.showInputDialog(
                 null,
-                "选择需要修复项目索引的项目",
-                "修复项目索引",
+                "选择需要构建缓存的项目",
+                "构建项目缓存",
                 JOptionPane.QUESTION_MESSAGE,
                 null,
                 choices.toTypedArray(),
@@ -445,24 +448,30 @@ class CompletionConfigurable : Configurable {
         }
 
         button.isEnabled = false
-        testStatusLabel.text = "正在修复 ${project.name} 的项目索引…"
+        projectCacheStatusLabel.text = "正在构建 ${project.name} 的项目缓存…"
         var indexed = false
-        object : Task.Backgroundable(project, "修复项目索引", true) {
+        object : Task.Backgroundable(project, "构建项目缓存", true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = false
                 indexed = runBlocking {
-                    com.llmidea.completion.rag.RagProjectIndexService.getInstance(project).rebuildNow()
+                    com.llmidea.completion.rag.RagProjectIndexService
+                        .getInstance(project)
+                        .rebuildNow(includeEmbeddings = true)
                 }
             }
 
             override fun onFinished() {
                 com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater {
                     button.isEnabled = true
-                    testStatusLabel.text = if (indexed) {
-                        "项目索引修复完成"
+                    val status = com.llmidea.completion.rag.RagProjectIndexService
+                        .getInstance(project).status.value
+                    projectCacheStatusLabel.text = if (indexed) {
+                        "缓存完成：${status.graphFileCount} 个文件，${status.chunkCount} 个代码块，" +
+                            "${status.symbolCount} 个符号，${status.edgeCount} 条关系"
                     } else {
-                        "未完成：项目理解服务不可用或任务已取消"
+                        "部分完成：${status.graphFileCount} 个图谱文件；语义缓存可稍后重试"
                     }
+                    button.text = "重建项目缓存"
                 }
             }
         }.queue()
@@ -554,7 +563,7 @@ class CompletionConfigurable : Configurable {
                 com.llmidea.completion.rag.EmbeddingServerRunner.instance.stop()
             }
         }
-        if (settings.ragEnabled) {
+        if (settings.ragEnabled || settings.graphEnabled) {
             com.intellij.openapi.project.ProjectManager.getInstance().openProjects.forEach { project ->
                 com.llmidea.completion.rag.RagProjectIndexService.getInstance(project).refreshSettings()
             }

@@ -307,11 +307,13 @@ class CompletionSettingsValidatorTest {
     }
 
     @Test
-    fun `cross file context SYMBOLS accepted`() {
-        val r = validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
-            "MULTI_LINE", "64", "SYMBOLS", "1500")
-        assertEquals("SYMBOLS", r.crossFileContext)
-        assertEquals(1500, r.crossFileMaxChars)
+    fun `legacy cross file context SYMBOLS is rejected by new UI`() {
+        assertFailsWith<ConfigurationException> {
+            validate(
+                "http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+                "MULTI_LINE", "64", "SYMBOLS", "1500"
+            )
+        }
     }
 
     @Test

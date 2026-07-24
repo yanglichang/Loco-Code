@@ -212,13 +212,12 @@ fun effectiveCapsWithCrossFile(settings): Triple<Int, Int, Int> {
 
 - `src/main/kotlin/com/llmidea/completion/completion/CrossFileContextGatherer.kt`
 
-### 三种模式
+### 两种模式
 
 | 模式 | 行为 | 性能 |
 |------|------|------|
 | `NONE` | 不收集 | 无 |
 | `IMPORTS` | 遍历 PSI 第一层子节点，识别 `import`/`package`/`#include`/`using` 等语句 | 极低（单文件 PSI 遍历） |
-| `SYMBOLS` | 从光标向上查找 `PsiReference`（最多 5 层），resolve 到定义，提取定义所在文件的前 3 行签名 | 中（跨文件 PSI 解析） |
 
 ### 格式化
 
@@ -228,24 +227,15 @@ import com.example.Foo
 import com.example.Bar
 ```
 
-```
-// related symbols:
-// from Foo.kt:
-class Foo(val name: String)
-// from Bar.kt:
-fun process(foo: Foo): Result
-```
-
 ### 约束
 
-- 只查一层引用，不做递归
-- 同文件定义不算跨文件
-- 同名文件去重
+- 旧 `SYMBOLS` 配置迁移到 `IMPORTS + Code Graph`
+- 补全热路径不再执行 `PsiReference.resolve`
 - 总长度受 `crossFileMaxChars` 限制（从上下文预算优先扣除）
 
 ### 测试
 
-- `src/test/kotlin/com/llmidea/completion/completion/CrossFileContextGathererTest.kt` — IMPORTS/SYMBOLS 模式、格式化、截断。
+- `src/test/kotlin/com/llmidea/completion/completion/CrossFileContextGathererTest.kt` — IMPORTS 格式化与截断。
 
 ---
 

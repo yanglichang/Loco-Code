@@ -18,15 +18,15 @@ import java.util.concurrent.ConcurrentHashMap
  *  - [retrieveCached] 补全时直接取缓存,不做 HTTP 调用,零延迟;
  *  - 缓存 key = 文件路径,缓存 value = RAG 上下文文本;
  *  - 文件变化时缓存自动失效([invalidate]);
- *  - [retrieve] 是同步阻塞版本(仅在重建索引时使用)。
+ *  - [retrieve] 是同步阻塞版本(仅供显式诊断使用)。
  */
 object RagRetriever {
 
     private val log = logger<RagRetriever>()
     private val embeddingClient = EmbeddingClient()
 
-    /** 文件路径 → RAG 上下文文本缓存。 */
-    private val cache = ConcurrentHashMap<String, String>()
+    /** 文件路径 → 已排序代码块与格式化文本；补全热路径不再重新做向量检索。 */
+    private val cache = ConcurrentHashMap<String, CachedRagResult>()
 
     /** 当前正在预计算的文件(避免重复预取)。 */
     private val prefetching = ConcurrentHashMap.newKeySet<String>()
@@ -71,14 +71,17 @@ object RagRetriever {
      * @return 缓存的 RAG 上下文文本;无缓存时返回空串(本次补全不含 RAG,下次 prefetch 后生效)
      */
     fun retrieveCached(project: Project, filePath: String): String {
-        return cache[cacheKey(project, filePath)] ?: ""
+        return retrieveCachedResult(project, filePath).context
     }
+
+    fun retrieveCachedResult(project: Project, filePath: String): CachedRagResult =
+        cache[cacheKey(project, filePath)] ?: CachedRagResult.EMPTY
 
     fun hasCached(project: Project, filePath: String): Boolean =
         cache.containsKey(cacheKey(project, filePath))
 
     /**
-     * 同步阻塞检索(仅在重建索引时使用,不在补全路径上调用)。
+     * 同步阻塞检索(仅供显式诊断使用,不在补全路径上调用)。
      *
      * @param query    查询文本
      * @param maxChars 格式化结果最大字符数
@@ -94,7 +97,7 @@ object RagRetriever {
     ): String {
         val result = doRetrieve(project, query, filePath, maxChars, topK)
         if (filePath.isNotBlank()) cache[cacheKey(project, filePath)] = result
-        return result
+        return result.context
     }
 
     /**
@@ -106,11 +109,11 @@ object RagRetriever {
         filePath: String,
         maxChars: Int,
         topK: Int
-    ): String {
-        if (query.isBlank() || maxChars <= 0) return ""
+    ): CachedRagResult {
+        if (query.isBlank() || maxChars <= 0) return CachedRagResult.EMPTY
 
         val store = EmbeddingStore.getInstance(project)
-        if (!store.hasData()) return ""
+        if (!store.hasData()) return CachedRagResult.EMPTY
 
         // EmbeddingClient.embed() 会自动选择 embedding server 或回退到补全 server
         val resp = EmbeddingScheduler.instance.runQuery { embeddingClient.embed(query) }
@@ -118,18 +121,21 @@ object RagRetriever {
             is EmbeddingResponse.Ok -> resp.embedding
             else -> {
                 log.debug("RAG retrieve: embedding 不可用,降级")
-                return ""
+                return CachedRagResult.EMPTY
             }
         }
 
         val scored = store.search(queryVec, topK, excludeFilePath = filePath)
-        if (scored.isEmpty()) return ""
+        if (scored.isEmpty()) return CachedRagResult.EMPTY
 
-        return RagFormatter.format(scored, maxChars)
+        return CachedRagResult(
+            context = RagFormatter.format(scored, maxChars),
+            scoredChunks = scored
+        )
     }
 
     /**
-     * 检查 SQLite 向量索引是否有数据(用户是否已点"重建索引")。
+     * 检查 SQLite 向量索引是否有数据(用户是否已构建项目缓存)。
      * 无数据时跳过 RAG,避免无意义的 embedding 调用。
      */
     fun hasIndex(project: Project): Boolean {
@@ -203,5 +209,14 @@ object RagRetriever {
         }
         sb.append(nearCursor)
         return sb.toString()
+    }
+}
+
+data class CachedRagResult(
+    val context: String,
+    val scoredChunks: List<ScoredChunk>
+) {
+    companion object {
+        val EMPTY = CachedRagResult("", emptyList())
     }
 }

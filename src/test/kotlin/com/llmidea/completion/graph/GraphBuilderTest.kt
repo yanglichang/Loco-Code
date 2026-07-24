@@ -102,5 +102,43 @@ class GraphBuilderTest {
         assertEquals(1, callEdges.size)
         assertEquals("Player.attack", callEdges[0].from)
         assertEquals("calculate", callEdges[0].to)
+        assertEquals(listOf("DamageCalculator.calculate"), related.map { it.name })
+    }
+
+    @Test
+    fun `expandFrom traverses at most five layers`() {
+        val names = (0..6).map { "Service$it.step$it" }
+        val symbols = names.associateWith { name ->
+            GraphSymbol(name, "method", "$name.kt", SourceRange(0, 2))
+        }
+        val edges = names.zipWithNext { from, to ->
+            GraphEdge(from, to, EdgeKind.CALL)
+        }
+        val graph = CodeGraph(symbols, edges)
+
+        val related = graph.expandFrom(names[0], maxDepth = 5, maxResults = 50)
+
+        assertEquals(names.subList(1, 6), related.map { it.name })
+        assertTrue(names[6] !in related.map { it.name })
+    }
+
+    @Test
+    fun `expandFrom terminates cycles without duplicate symbols`() {
+        val names = (0..2).map { "Cycle$it.step" }
+        val graph = CodeGraph(
+            symbols = names.associateWith { name ->
+                GraphSymbol(name, "method", "$name.kt", SourceRange(0, 2))
+            },
+            edges = listOf(
+                GraphEdge(names[0], names[1], EdgeKind.CALL),
+                GraphEdge(names[1], names[2], EdgeKind.CALL),
+                GraphEdge(names[2], names[0], EdgeKind.CALL)
+            )
+        )
+
+        val related = graph.expandFrom(names[0], maxDepth = 5, maxResults = 50)
+
+        assertEquals(2, related.size)
+        assertEquals(related.map { it.name }.toSet().size, related.size)
     }
 }

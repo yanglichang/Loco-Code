@@ -1,5 +1,10 @@
 package com.llmidea.completion.rag
 
+import com.llmidea.completion.ast.SourceRange
+import com.llmidea.completion.graph.CodeGraph
+import com.llmidea.completion.graph.EdgeKind
+import com.llmidea.completion.graph.GraphEdge
+import com.llmidea.completion.graph.GraphSymbol
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import java.sql.Connection
@@ -159,6 +164,84 @@ class EmbeddingStorePersistenceTest {
         connect(databasePath).use { database ->
             assertEquals(0, rowCount(database, "indexed_files"))
             assertEquals(0, rowCount(database, "code_chunks"))
+        }
+    }
+
+    @Test
+    fun `graph survives restart and embedding profile reset`() {
+        val databasePath = tempDir.resolve("graph-round-trip.db")
+        val filePath = "src/OrderService.kt"
+        val graph = CodeGraph(
+            symbols = mapOf(
+                "OrderService.create" to GraphSymbol(
+                    "OrderService.create",
+                    "method",
+                    filePath,
+                    SourceRange(3, 8)
+                ),
+                "OrderRepository.save" to GraphSymbol(
+                    "OrderRepository.save",
+                    "method",
+                    filePath,
+                    SourceRange(10, 12)
+                )
+            ),
+            edges = listOf(
+                GraphEdge("OrderService.create", "OrderRepository.save", EdgeKind.CALL)
+            )
+        )
+
+        EmbeddingStore(databasePath.toString()).also { store ->
+            try {
+                assertTrue(store.warmUp("profile-a").success)
+                assertTrue(store.replaceGraphFile(filePath, "graph-hash", graph))
+            } finally {
+                store.dispose()
+            }
+        }
+
+        EmbeddingStore(databasePath.toString()).also { store ->
+            try {
+                val warmed = store.warmUp("profile-b")
+                assertTrue(warmed.success)
+                assertTrue(warmed.resetForProfileChange)
+                assertEquals(1, warmed.graphFileCount)
+                assertEquals(2, warmed.symbolCount)
+                assertEquals(1, warmed.edgeCount)
+                assertEquals(graph, store.graphFile(filePath)?.graph)
+            } finally {
+                store.dispose()
+            }
+        }
+    }
+
+    @Test
+    fun `deleteByFile removes graph and rag together`() {
+        val databasePath = tempDir.resolve("delete-project-cache.db")
+        val state = fileState("src/DeleteCache.kt", contentHash = "delete-cache")
+        val chunk = chunk(state.filePath, "DeleteCache.run", "fun run() = Unit")
+        val graph = CodeGraph(
+            symbols = mapOf(
+                "DeleteCache.run" to GraphSymbol(
+                    "DeleteCache.run",
+                    "method",
+                    state.filePath,
+                    SourceRange(0, 0)
+                )
+            )
+        )
+        val store = EmbeddingStore(databasePath.toString())
+        try {
+            assertTrue(store.warmUp("profile-a").success)
+            assertTrue(store.replaceFile(state, listOf(chunk to floatArrayOf(1f, 0f))))
+            assertTrue(store.replaceGraphFile(state.filePath, state.contentHash, graph))
+
+            assertTrue(store.deleteByFile(state.filePath))
+
+            assertNull(store.fileState(state.filePath))
+            assertNull(store.graphFile(state.filePath))
+        } finally {
+            store.dispose()
         }
     }
 

@@ -21,6 +21,7 @@ import com.llmidea.completion.graph.CodeGraphService
 import com.llmidea.completion.graph.GraphContextResult
 import com.llmidea.completion.rag.RagProjectIndexService
 import com.llmidea.completion.rag.RagRetriever
+import com.llmidea.completion.rag.EmbeddingStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.coroutineScope
@@ -144,7 +145,8 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
 
         // 第四阶段:跨文件上下文预算分配。当 crossFileContext != NONE 时,
         // 跨文件字符数优先从总预算扣除,余量给 prefix/suffix。
-        val useCrossFile = settings.crossFileContext != CompletionSettings.NONE_CROSS_FILE_MODE
+        val useCrossFile =
+            settings.crossFileContext == CompletionSettings.IMPORTS_CROSS_FILE_MODE
         // Phase 1:RAG 和 Graph 上下文也参与预算分配。
         val useRag = settings.ragEnabled
         val useGraph = settings.graphEnabled
@@ -153,9 +155,12 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
             RagProjectIndexService.getInstance(project).also { it.start() }
         } else null
         val ragLookupStartedAt = System.nanoTime()
-        val cachedRagContext = if (useRag && psiSnapshot.filePath.isNotEmpty()) {
-            RagRetriever.retrieveCached(project, psiSnapshot.filePath)
-        } else ""
+        val cachedRagResult = if (useRag && psiSnapshot.filePath.isNotEmpty()) {
+            RagRetriever.retrieveCachedResult(project, psiSnapshot.filePath)
+        } else {
+            com.llmidea.completion.rag.CachedRagResult.EMPTY
+        }
+        val cachedRagContext = cachedRagResult.context
         val ragLookupMs = elapsedMillis(ragLookupStartedAt)
 
         val allocation = FimPromptBuilder.effectiveCapsWithOptionalContexts(
@@ -180,13 +185,13 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
 
         // Phase 1:RAG 上下文检索。
         // 策略:异步预取 + 内存缓存
-        //  - SQLite 向量索引是持久的(用户点"重建索引"后存磁盘,不丢)
+        //  - SQLite 向量索引是持久的(用户构建项目缓存后存磁盘,不丢)
         //  - 检索结果缓存在内存中(文件路径 → RAG 上下文文本)
         //  - 补全时取缓存(零延迟);后台 prefetch 更新缓存供下次用
         //  - 首次补全不等待查询 embedding,后台结果供后续补全使用
         //  - 索引为空:跳过 RAG,返回空串
         val filePath = psiSnapshot.filePath
-        val ragContext = if (useRag && effRag > 0 && filePath.isNotEmpty()) {
+        val boundedRagContext = if (useRag && effRag > 0 && filePath.isNotEmpty()) {
             // 补全热路径只读缓存;首次和过期检索均在后台完成,供后续请求使用。
             val nearCursor = prefix.takeLast(minOf(prefix.length, 500)).toString()
             val query = RagRetriever.buildQuery(psiSnapshot.fileName, nearCursor)
@@ -217,7 +222,26 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
             )
             cached
         } else GraphContextResult("", false)
-        val graphContext = graphResult.context
+        val graphChunks = if (graphResult.relatedSymbols.isNotEmpty()) {
+            EmbeddingStore.getInstance(project).chunksForSymbols(
+                graphResult.relatedSymbols,
+                excludeFilePath = psiSnapshot.filePath,
+                maxResults = MAX_GRAPH_CODE_CHUNKS
+            )
+        } else {
+            emptyList()
+        }
+        val rankedProjectContext = ProjectContextFormatter.formatRankedProjectChunks(
+            cachedRagResult.scoredChunks,
+            graphChunks,
+            effRag + effGraph
+        )
+        val ragContext = rankedProjectContext.ifBlank { boundedRagContext }
+        val graphContext = if (graphChunks.isNotEmpty() && rankedProjectContext.isNotEmpty()) {
+            ""
+        } else {
+            graphResult.context
+        }
         val graphLookupMs = elapsedMillis(graphStartedAt)
 
         // 手动触发(DirectCall)时允许空文件:只发 metadata-only prompt。
@@ -262,7 +286,8 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
             "completion.trace req=$requestId phase=context snapshotMs=$snapshotMs " +
                 "crossFileMs=$crossFileMs ragLookupMs=$ragLookupMs " +
                 "ragHit=${cachedRagContext.isNotBlank()} graphLookupMs=$graphLookupMs " +
-                "graphHit=${graphResult.cacheHit} prepMs=$prepMs"
+                "graphHit=${graphResult.cacheHit} graphSymbols=${graphResult.relatedSymbols.size} " +
+                "graphChunks=${graphChunks.size} graphChars=${graphContext.length} prepMs=$prepMs"
         )
 
         if (settings.streaming) {
@@ -594,5 +619,6 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
     companion object {
         private const val MAX_SCOPE_LINE_CHARS = 500
         private const val MAX_PREVIOUS_LINES_TO_INSPECT = 20
+        private const val MAX_GRAPH_CODE_CHUNKS = 8
     }
 }

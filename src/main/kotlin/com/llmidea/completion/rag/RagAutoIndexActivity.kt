@@ -8,7 +8,7 @@ import com.llmidea.completion.config.CompletionSettings
 class RagAutoIndexActivity : StartupActivity.Background {
     override fun runActivity(project: Project) {
         val settings = CompletionSettings.instance
-        if (!settings.ragEnabled) return
+        if (!settings.ragEnabled && !settings.graphEnabled) return
         RagProjectIndexService.getInstance(project).start()
     }
 }

@@ -8,8 +8,7 @@ import kotlin.test.assertTrue
  * CrossFileContextGatherer 纯函数式单测(不依赖平台 PSI)。
  *
  * PSI 依赖的 [CrossFileContextGatherer.gather] 入口在 runIde 集成环境验证;
- * 这里只覆盖 [CrossFileContextGatherer.formatImports] 和
- * [CrossFileContextGatherer.formatSymbols]。
+ * 这里只覆盖 [CrossFileContextGatherer.formatImports]。
  */
 class CrossFileContextGathererTest {
 
@@ -70,59 +69,4 @@ class CrossFileContextGathererTest {
         assertTrue(!out.contains("import pkg10"))
     }
 
-    @Test
-    fun `formatSymbols empty list returns empty`() {
-        assertEquals("", CrossFileContextGatherer.formatSymbols(emptyList(), 1000))
-    }
-
-    @Test
-    fun `formatSymbols single signature`() {
-        val out = CrossFileContextGatherer.formatSymbols(
-            listOf("Foo.kt" to "class Foo(val x: Int)"),
-            1000
-        )
-        assertTrue(out.startsWith("// related symbols:"))
-        assertTrue(out.contains("// from Foo.kt:"))
-        assertTrue(out.contains("class Foo(val x: Int)"))
-    }
-
-    @Test
-    fun `formatSymbols multiple signatures`() {
-        val out = CrossFileContextGatherer.formatSymbols(
-            listOf(
-                "Foo.kt" to "class Foo",
-                "Bar.kt" to "fun process(): Int"
-            ),
-            1000
-        )
-        assertTrue(out.contains("// from Foo.kt:"))
-        assertTrue(out.contains("class Foo"))
-        assertTrue(out.contains("// from Bar.kt:"))
-        assertTrue(out.contains("fun process(): Int"))
-    }
-
-    @Test
-    fun `formatSymbols truncated by maxChars`() {
-        val longSig = "class " + "X".repeat(200)
-        val out = CrossFileContextGatherer.formatSymbols(listOf("Foo.kt" to longSig), 50)
-        // 第一条就超限,只保留 header
-        assertEquals("// related symbols:", out)
-    }
-
-    @Test
-    fun `formatSymbols zero maxChars returns empty`() {
-        assertEquals(
-            "",
-            CrossFileContextGatherer.formatSymbols(listOf("Foo.kt" to "class Foo"), 0)
-        )
-    }
-
-    @Test
-    fun `formatSymbols stops adding when budget exhausted`() {
-        val sigs = (1..10).map { "File$it.kt" to "class C$it" }
-        val out = CrossFileContextGatherer.formatSymbols(sigs, 60)
-        assertTrue(out.contains("// from File1.kt:"))
-        // 不应包含第 10 个
-        assertTrue(!out.contains("File10.kt"))
-    }
 }

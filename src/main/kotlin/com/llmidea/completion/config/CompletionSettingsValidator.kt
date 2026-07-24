@@ -142,11 +142,10 @@ object CompletionSettingsValidator {
         // 第四阶段:跨文件上下文模式。
         val cfm = crossFileContext.trim()
         if (cfm != CompletionSettings.NONE_CROSS_FILE_MODE &&
-            cfm != CompletionSettings.IMPORTS_CROSS_FILE_MODE &&
-            cfm != CompletionSettings.SYMBOLS_CROSS_FILE_MODE) {
+            cfm != CompletionSettings.IMPORTS_CROSS_FILE_MODE) {
             throw ConfigurationException(
                 "Cross-file context 必须是 ${CompletionSettings.NONE_CROSS_FILE_MODE}、" +
-                    "${CompletionSettings.IMPORTS_CROSS_FILE_MODE} 或 ${CompletionSettings.SYMBOLS_CROSS_FILE_MODE}"
+                    CompletionSettings.IMPORTS_CROSS_FILE_MODE
             )
         }
 

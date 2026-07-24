@@ -14,6 +14,7 @@ import com.intellij.openapi.vfs.newvfs.events.VFileMoveEvent
 import com.intellij.openapi.vfs.newvfs.events.VFilePropertyChangeEvent
 import com.llmidea.completion.config.CompletionSettings
 import com.llmidea.completion.conn.LlamaConnectionService
+import com.llmidea.completion.graph.CodeGraphService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,6 +42,9 @@ data class RagIndexStatus(
     val phase: RagIndexPhase,
     val fileCount: Int = 0,
     val chunkCount: Int = 0,
+    val graphFileCount: Int = 0,
+    val symbolCount: Int = 0,
+    val edgeCount: Int = 0,
     val reason: String = ""
 )
 
@@ -82,11 +86,13 @@ class RagProjectIndexService(private val project: Project) : Disposable {
         }
     }
 
-    suspend fun rebuildNow(): Boolean = indexMutex.withLock {
+    suspend fun rebuildNow(
+        includeEmbeddings: Boolean = CompletionSettings.instance.ragEnabled
+    ): Boolean = indexMutex.withLock {
         start()
         if (!store.isWarmedUp()) warmUp()
         if (!store.isWarmedUp()) return@withLock false
-        reconcile(force = true)
+        reconcile(force = true, includeEmbeddings = includeEmbeddings)
     }
 
     fun refreshSettings() {
@@ -121,14 +127,25 @@ class RagProjectIndexService(private val project: Project) : Disposable {
     private fun warmUp() {
         _status.value = RagIndexStatus(RagIndexPhase.WARMING)
         val result = store.warmUp(RagIndexProfile.current())
+        if (result.success) refreshGraphSnapshot()
         _status.value = if (result.success) {
-            RagIndexStatus(RagIndexPhase.READY, result.fileCount, result.chunkCount)
+            RagIndexStatus(
+                RagIndexPhase.READY,
+                result.fileCount,
+                result.chunkCount,
+                result.graphFileCount,
+                result.symbolCount,
+                result.edgeCount
+            )
         } else {
             RagIndexStatus(RagIndexPhase.ERROR, reason = result.reason)
         }
     }
 
-    private suspend fun reconcile(force: Boolean): Boolean {
+    private suspend fun reconcile(
+        force: Boolean,
+        includeEmbeddings: Boolean = CompletionSettings.instance.ragEnabled
+    ): Boolean {
         _status.value = RagIndexStatus(
             RagIndexPhase.INDEXING,
             store.fileStates().size,
@@ -139,18 +156,15 @@ class RagProjectIndexService(private val project: Project) : Disposable {
             indicator = EmptyProgressIndicator(),
             embeddingClient = EmbeddingClient(),
             store = store,
+            includeEmbeddings = includeEmbeddings,
             force = force
         )
+        refreshGraphSnapshot()
         RagRetriever.clearProject(project)
         _status.value = if (success) {
-            RagIndexStatus(RagIndexPhase.READY, store.fileStates().size, store.chunkCount())
+            currentStatus(RagIndexPhase.READY)
         } else {
-            RagIndexStatus(
-                RagIndexPhase.ERROR,
-                store.fileStates().size,
-                store.chunkCount(),
-                "部分文件索引失败,旧索引已保留"
-            )
+            currentStatus(RagIndexPhase.ERROR, "部分文件缓存失败,可用部分已保留")
         }
         return success
     }
@@ -161,7 +175,7 @@ class RagProjectIndexService(private val project: Project) : Disposable {
             object : BulkFileListener {
                 override fun after(events: List<VFileEvent>) {
                     val settings = CompletionSettings.instance
-                    if (!settings.ragEnabled || !settings.autoIndex) return
+                    if ((!settings.ragEnabled && !settings.graphEnabled) || !settings.autoIndex) return
                     for (event in events) {
                         if (!belongsToProject(event.path)) continue
                         pendingPaths.add(event.path)
@@ -185,7 +199,8 @@ class RagProjectIndexService(private val project: Project) : Disposable {
     }
 
     private suspend fun processPendingWork() {
-        if (!CompletionSettings.instance.ragEnabled || !CompletionSettings.instance.autoIndex) return
+        val settings = CompletionSettings.instance
+        if ((!settings.ragEnabled && !settings.graphEnabled) || !settings.autoIndex) return
         if (!store.isWarmedUp()) warmUp()
         if (!store.isWarmedUp()) return
 
@@ -207,26 +222,48 @@ class RagProjectIndexService(private val project: Project) : Disposable {
                 existingFiles.add(file)
             }
         }
+        if (paths.isNotEmpty()) refreshGraphSnapshot()
         if (existingFiles.isNotEmpty()) {
             _status.value = RagIndexStatus(
                 RagIndexPhase.INDEXING,
                 store.fileStates().size,
                 store.chunkCount()
             )
-            CodeIndexer.indexFiles(
+            val success = CodeIndexer.indexFiles(
                 project,
                 existingFiles,
                 EmptyProgressIndicator(),
                 EmbeddingClient(),
-                store
+                store,
+                includeEmbeddings = settings.ragEnabled
             )
+            refreshGraphSnapshot()
             RagRetriever.clearProject(project)
-            _status.value = RagIndexStatus(
-                RagIndexPhase.READY,
-                store.fileStates().size,
-                store.chunkCount()
-            )
+            _status.value = if (success) {
+                currentStatus(RagIndexPhase.READY)
+            } else {
+                currentStatus(RagIndexPhase.ERROR, "部分文件缓存失败,可用部分已保留")
+            }
+        } else if (paths.isNotEmpty()) {
+            _status.value = currentStatus(RagIndexPhase.READY)
         }
+    }
+
+    private fun refreshGraphSnapshot() {
+        CodeGraphService.getInstance(project).loadPersistentGraphs(store.graphFiles())
+    }
+
+    private fun currentStatus(phase: RagIndexPhase, reason: String = ""): RagIndexStatus {
+        val graphs = store.graphFiles()
+        return RagIndexStatus(
+            phase = phase,
+            fileCount = store.fileStates().size,
+            chunkCount = store.chunkCount(),
+            graphFileCount = graphs.size,
+            symbolCount = graphs.values.sumOf { it.graph.symbols.size },
+            edgeCount = graphs.values.sumOf { it.graph.edges.size },
+            reason = reason
+        )
     }
 
     private fun belongsToProject(path: String): Boolean {

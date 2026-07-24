@@ -109,7 +109,7 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
      * 跨文件上下文模式(第四阶段):
      *  - `NONE`:不收集跨文件上下文(默认);
      *  - `IMPORTS`:仅收集当前文件的 import 语句文本;
-     *  - `SYMBOLS`:从光标位置的符号引用解析定义,提取签名文本。
+     * 旧版 `SYMBOLS` 会在加载配置时迁移为 `IMPORTS`，符号关系统一由 Code Graph 提供。
      * 收集到的上下文插入到 FIM prompt 的 metadata 之后、prefix 之前。
      */
     var crossFileContext: String = NONE_CROSS_FILE_MODE
@@ -259,9 +259,11 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
         }
 
         // 第四阶段:跨文件上下文模式与字符数规范化。
-        if (crossFileContext != NONE_CROSS_FILE_MODE &&
-            crossFileContext != IMPORTS_CROSS_FILE_MODE &&
-            crossFileContext != SYMBOLS_CROSS_FILE_MODE) {
+        if (crossFileContext == SYMBOLS_CROSS_FILE_MODE) {
+            crossFileContext = IMPORTS_CROSS_FILE_MODE
+            graphEnabled = true
+        } else if (crossFileContext != NONE_CROSS_FILE_MODE &&
+            crossFileContext != IMPORTS_CROSS_FILE_MODE) {
             crossFileContext = NONE_CROSS_FILE_MODE
         }
         if (crossFileMaxChars < 0) {
@@ -336,6 +338,7 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
         // 第四阶段:跨文件上下文。
         const val NONE_CROSS_FILE_MODE = "NONE"
         const val IMPORTS_CROSS_FILE_MODE = "IMPORTS"
+        /** 仅用于读取旧配置；运行期符号查询已合并进 Code Graph。 */
         const val SYMBOLS_CROSS_FILE_MODE = "SYMBOLS"
         const val DEFAULT_CROSS_FILE_MAX_CHARS = 2000
         const val MAX_CROSS_FILE_MAX_CHARS = 20_000

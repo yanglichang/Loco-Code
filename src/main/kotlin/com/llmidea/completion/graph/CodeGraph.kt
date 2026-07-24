@@ -37,9 +37,7 @@ data class CodeGraph(
         val queue: ArrayDeque<Pair<String, Int>> = ArrayDeque()
 
         // 起始:先尝试精确匹配,再尝试后缀匹配
-        val startKey: String = symbols[symbol]?.name ?: symbols.keys.firstOrNull {
-            it.endsWith(".$symbol") || it == symbol
-        } ?: return emptyList()
+        val startKey = resolveSymbolKey(symbol) ?: return emptyList()
 
         queue.addLast(Pair(startKey, 0))
         visited.add(startKey)
@@ -54,14 +52,16 @@ data class CodeGraph(
 
             // 沿边扩展
             for (edge in edges) {
-                if (edge.from == current && edge.to !in visited) {
-                    visited.add(edge.to)
-                    queue.addLast(edge.to to depth + 1)
+                val resolvedFrom = resolveSymbolKey(edge.from)
+                val resolvedTo = resolveSymbolKey(edge.to)
+                if (resolvedFrom == current && resolvedTo != null && resolvedTo !in visited) {
+                    visited.add(resolvedTo)
+                    queue.addLast(resolvedTo to depth + 1)
                 }
                 // 反向:谁调用了我
-                if (edge.to == current && edge.from !in visited) {
-                    visited.add(edge.from)
-                    queue.addLast(edge.from to depth + 1)
+                if (resolvedTo == current && resolvedFrom != null && resolvedFrom !in visited) {
+                    visited.add(resolvedFrom)
+                    queue.addLast(resolvedFrom to depth + 1)
                 }
             }
         }
@@ -73,6 +73,15 @@ data class CodeGraph(
      * 图是否为空(无符号)。
      */
     fun isEmpty(): Boolean = symbols.isEmpty()
+
+    private fun resolveSymbolKey(raw: String): String? {
+        if (raw in symbols) return raw
+        val shortName = raw.substringAfterLast('.')
+        val matches = symbols.keys.filter {
+            it == raw || it.endsWith(".$raw") || it.substringAfterLast('.') == shortName
+        }
+        return matches.singleOrNull() ?: matches.firstOrNull()
+    }
 }
 
 /**

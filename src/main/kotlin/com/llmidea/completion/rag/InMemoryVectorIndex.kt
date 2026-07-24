@@ -8,7 +8,7 @@ import kotlin.math.sqrt
 
 class InMemoryVectorIndex {
 
-    private val files = AtomicReference<Map<String, List<Pair<CodeChunk, FloatArray>>>>(emptyMap())
+    private val snapshot = AtomicReference(IndexSnapshot())
 
     fun replaceFile(filePath: String, entries: List<Pair<CodeChunk, FloatArray>>) {
         if (entries.isEmpty()) {
@@ -18,34 +18,66 @@ class InMemoryVectorIndex {
 
         val replacement = Collections.unmodifiableList(ArrayList(entries))
         while (true) {
-            val current = files.get()
-            val updated = LinkedHashMap(current)
+            val current = snapshot.get()
+            val updated = LinkedHashMap(current.files)
             updated[filePath] = replacement
-            if (files.compareAndSet(current, Collections.unmodifiableMap(updated))) return
+            val immutableFiles = Collections.unmodifiableMap(updated)
+            val next = IndexSnapshot(immutableFiles, buildSymbolIndex(immutableFiles))
+            if (snapshot.compareAndSet(current, next)) return
         }
     }
 
     fun removeFile(filePath: String) {
         while (true) {
-            val current = files.get()
-            if (filePath !in current) return
+            val current = snapshot.get()
+            if (filePath !in current.files) return
 
-            val updated = LinkedHashMap(current)
+            val updated = LinkedHashMap(current.files)
             updated.remove(filePath)
-            if (files.compareAndSet(current, Collections.unmodifiableMap(updated))) return
+            val immutableFiles = Collections.unmodifiableMap(updated)
+            val next = IndexSnapshot(immutableFiles, buildSymbolIndex(immutableFiles))
+            if (snapshot.compareAndSet(current, next)) return
         }
     }
 
     fun clear() {
-        files.set(emptyMap())
+        snapshot.set(IndexSnapshot())
     }
 
-    fun isEmpty(): Boolean = files.get().isEmpty()
+    fun isEmpty(): Boolean = snapshot.get().files.isEmpty()
 
-    fun chunkCount(): Int = files.get().values.sumOf { it.size }
+    fun chunkCount(): Int = snapshot.get().files.values.sumOf { it.size }
 
     fun fileEntries(filePath: String): List<Pair<CodeChunk, FloatArray>> =
-        files.get()[filePath].orEmpty()
+        snapshot.get().files[filePath].orEmpty()
+
+    /**
+     * Graph 查询根据预先构建的符号倒排表取得代码块，不访问 SQLite，也不扫描
+     * 全部向量。支持完整名与短名称后缀匹配。
+     */
+    fun chunksForSymbols(
+        symbolNames: Collection<String>,
+        excludeFilePath: String? = null,
+        maxResults: Int = 8
+    ): List<CodeChunk> {
+        if (symbolNames.isEmpty() || maxResults <= 0) return emptyList()
+        val result = ArrayList<CodeChunk>(minOf(maxResults, 8))
+        val seen = HashSet<String>()
+        val symbolIndex = snapshot.get().symbols
+        for (wanted in symbolNames) {
+            val candidates = buildList {
+                addAll(symbolIndex[wanted].orEmpty())
+                addAll(symbolIndex[shortSymbolKey(wanted.substringAfterLast('.'))].orEmpty())
+            }
+            for (chunk in candidates) {
+                if (chunk.filePath == excludeFilePath) continue
+                val key = "${chunk.filePath}:${chunk.lineStart}:${chunk.lineEnd}"
+                if (seen.add(key)) result.add(chunk)
+                if (result.size >= maxResults) return result
+            }
+        }
+        return result
+    }
 
     fun search(
         query: FloatArray,
@@ -58,7 +90,7 @@ class InMemoryVectorIndex {
         val best = PriorityQueue(WORST_FIRST)
         var order = 0L
 
-        for ((filePath, entries) in files.get()) {
+        for ((filePath, entries) in snapshot.get().files) {
             if (filePath == excludeFilePath) continue
             for ((chunk, vector) in entries) {
                 val score = cosineSimilarity(query, queryMagnitude, vector) ?: continue
@@ -117,6 +149,30 @@ class InMemoryVectorIndex {
     )
 
     private companion object {
+        private data class IndexSnapshot(
+            val files: Map<String, List<Pair<CodeChunk, FloatArray>>> = emptyMap(),
+            val symbols: Map<String, List<CodeChunk>> = emptyMap()
+        )
+
+        private fun buildSymbolIndex(
+            files: Map<String, List<Pair<CodeChunk, FloatArray>>>
+        ): Map<String, List<CodeChunk>> {
+            val mutable = LinkedHashMap<String, MutableList<CodeChunk>>()
+            for (entries in files.values) {
+                for ((chunk, _) in entries) {
+                    val symbol = chunk.symbol ?: continue
+                    mutable.getOrPut(symbol, ::ArrayList).add(chunk)
+                    mutable.getOrPut(shortSymbolKey(symbol.substringAfterLast('.')), ::ArrayList)
+                        .add(chunk)
+                }
+            }
+            return Collections.unmodifiableMap(
+                mutable.mapValues { Collections.unmodifiableList(it.value) }
+            )
+        }
+
+        private fun shortSymbolKey(shortName: String): String = "\u0000$shortName"
+
         val WORST_FIRST = Comparator<RankedChunk> { left, right ->
             val scoreComparison = left.scored.score.compareTo(right.scored.score)
             if (scoreComparison != 0) {

@@ -4,6 +4,11 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.project.Project
+import com.llmidea.completion.ast.SourceRange
+import com.llmidea.completion.graph.CodeGraph
+import com.llmidea.completion.graph.EdgeKind
+import com.llmidea.completion.graph.GraphEdge
+import com.llmidea.completion.graph.GraphSymbol
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -40,8 +45,16 @@ data class IndexWarmUpResult(
     val success: Boolean,
     val fileCount: Int = 0,
     val chunkCount: Int = 0,
+    val graphFileCount: Int = 0,
+    val symbolCount: Int = 0,
+    val edgeCount: Int = 0,
     val resetForProfileChange: Boolean = false,
     val reason: String = ""
+)
+
+data class PersistentGraphFile(
+    val contentHash: String,
+    val graph: CodeGraph
 )
 
 /**
@@ -63,6 +76,7 @@ class EmbeddingStore private constructor(
     private val dbLock = Any()
     private val memoryIndex = InMemoryVectorIndex()
     private val fileStates = AtomicReference<Map<String, IndexedFileState>>(emptyMap())
+    private val graphFiles = AtomicReference<Map<String, PersistentGraphFile>>(emptyMap())
     private val warmedUp = AtomicBoolean(false)
 
     @Volatile
@@ -103,23 +117,30 @@ class EmbeddingStore private constructor(
                 }
             }
             val validStates = states.filterKeys(entriesByFile::containsKey)
+            val loadedGraphs = loadGraphFiles(db)
             memoryIndex.clear()
             for ((filePath, entries) in entriesByFile) memoryIndex.replaceFile(filePath, entries)
             fileStates.set(validStates)
+            graphFiles.set(loadedGraphs)
             warmedUp.set(true)
             log.info(
                 "RAG index warmed: files=${validStates.size}, chunks=${memoryIndex.chunkCount()}, " +
-                    "profileReset=$resetForProfileChange"
+                    "graphFiles=${loadedGraphs.size}, symbols=${loadedGraphs.values.sumOf { it.graph.symbols.size }}, " +
+                    "edges=${loadedGraphs.values.sumOf { it.graph.edges.size }}, profileReset=$resetForProfileChange"
             )
             IndexWarmUpResult(
                 success = true,
                 fileCount = validStates.size,
                 chunkCount = memoryIndex.chunkCount(),
+                graphFileCount = loadedGraphs.size,
+                symbolCount = loadedGraphs.values.sumOf { it.graph.symbols.size },
+                edgeCount = loadedGraphs.values.sumOf { it.graph.edges.size },
                 resetForProfileChange = resetForProfileChange
             )
         } catch (e: Exception) {
             memoryIndex.clear()
             fileStates.set(emptyMap())
+            graphFiles.set(emptyMap())
             warmedUp.set(false)
             log.warn("RAG index warm-up failed: ${e.message}")
             IndexWarmUpResult(success = false, reason = e.message ?: "unknown error")
@@ -138,6 +159,16 @@ class EmbeddingStore private constructor(
 
     fun fileEntries(filePath: String): List<Pair<CodeChunk, FloatArray>> =
         memoryIndex.fileEntries(filePath)
+
+    fun graphFiles(): Map<String, PersistentGraphFile> = graphFiles.get()
+
+    fun graphFile(filePath: String): PersistentGraphFile? = graphFiles.get()[filePath]
+
+    fun chunksForSymbols(
+        symbolNames: Collection<String>,
+        excludeFilePath: String? = null,
+        maxResults: Int = 8
+    ): List<CodeChunk> = memoryIndex.chunksForSymbols(symbolNames, excludeFilePath, maxResults)
 
     fun search(
         query: FloatArray,
@@ -240,6 +271,122 @@ class EmbeddingStore private constructor(
         return replaceFile(state, entries)
     }
 
+    /**
+     * 原子替换一个文件的持久化图谱。Graph 与 embedding 独立提交：
+     * embedding 服务不可用时，调用关系仍然可以立即进入项目缓存。
+     */
+    fun replaceGraphFile(filePath: String, contentHash: String, graph: CodeGraph): Boolean {
+        if (filePath.isBlank()) return false
+        val committed = synchronized(dbLock) {
+            val db = try {
+                conn()
+            } catch (e: SQLException) {
+                log.warn("Graph store open failed: ${e.message}")
+                return@synchronized false
+            }
+            val previousAutoCommit = db.autoCommit
+            try {
+                db.autoCommit = false
+                db.prepareStatement(
+                    """
+                    INSERT INTO graph_files(file_path, content_hash, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(file_path) DO UPDATE SET
+                        content_hash = excluded.content_hash,
+                        updated_at = excluded.updated_at
+                    """.trimIndent()
+                ).use { statement ->
+                    statement.setString(1, filePath)
+                    statement.setString(2, contentHash)
+                    statement.setLong(3, System.currentTimeMillis())
+                    statement.executeUpdate()
+                }
+                db.prepareStatement("DELETE FROM graph_edges WHERE source_file = ?").use { statement ->
+                    statement.setString(1, filePath)
+                    statement.executeUpdate()
+                }
+                db.prepareStatement("DELETE FROM graph_symbols WHERE file_path = ?").use { statement ->
+                    statement.setString(1, filePath)
+                    statement.executeUpdate()
+                }
+                db.prepareStatement(
+                    """
+                    INSERT INTO graph_symbols
+                    (file_path, symbol_key, name, kind, start_line, end_line)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """.trimIndent()
+                ).use { statement ->
+                    for ((key, symbol) in graph.symbols) {
+                        statement.setString(1, filePath)
+                        statement.setString(2, key)
+                        statement.setString(3, symbol.name)
+                        statement.setString(4, symbol.kind)
+                        statement.setInt(5, symbol.range.startLine)
+                        statement.setInt(6, symbol.range.endLine)
+                        statement.addBatch()
+                    }
+                    statement.executeBatch()
+                }
+                db.prepareStatement(
+                    """
+                    INSERT INTO graph_edges
+                    (source_file, from_symbol, to_symbol, kind)
+                    VALUES (?, ?, ?, ?)
+                    """.trimIndent()
+                ).use { statement ->
+                    for (edge in graph.edges) {
+                        statement.setString(1, filePath)
+                        statement.setString(2, edge.from)
+                        statement.setString(3, edge.to)
+                        statement.setString(4, edge.kind.name)
+                        statement.addBatch()
+                    }
+                    statement.executeBatch()
+                }
+                db.commit()
+                true
+            } catch (e: SQLException) {
+                try {
+                    db.rollback()
+                } catch (_: SQLException) {
+                    // Keep the original failure.
+                }
+                log.warn("Graph replace failed for $filePath: ${e.message}")
+                false
+            } finally {
+                try {
+                    db.autoCommit = previousAutoCommit
+                } catch (_: SQLException) {
+                    // Connection will be recreated if needed.
+                }
+            }
+        }
+        if (!committed) return false
+        updateGraphSnapshot(filePath, PersistentGraphFile(contentHash, graph))
+        return true
+    }
+
+    /** 只删除 RAG 数据，保留同一文件已经可用的 Graph。 */
+    fun deleteRagByFile(filePath: String): Boolean {
+        val deleted = synchronized(dbLock) {
+            try {
+                conn().prepareStatement("DELETE FROM indexed_files WHERE file_path = ?").use { statement ->
+                    statement.setString(1, filePath)
+                    statement.executeUpdate()
+                }
+                true
+            } catch (e: SQLException) {
+                log.warn("EmbeddingStore delete RAG file failed: ${e.message}")
+                false
+            }
+        }
+        if (deleted) {
+            memoryIndex.removeFile(filePath)
+            removeFileStateSnapshot(filePath)
+        }
+        return deleted
+    }
+
     fun updateFileState(state: IndexedFileState): Boolean {
         val updated = synchronized(dbLock) {
             try {
@@ -257,9 +404,28 @@ class EmbeddingStore private constructor(
     fun deleteByFile(filePath: String): Boolean {
         val deleted = synchronized(dbLock) {
             try {
-                conn().prepareStatement("DELETE FROM indexed_files WHERE file_path = ?").use { statement ->
-                    statement.setString(1, filePath)
-                    statement.executeUpdate()
+                val db = conn()
+                val previousAutoCommit = db.autoCommit
+                try {
+                    db.autoCommit = false
+                    db.prepareStatement("DELETE FROM indexed_files WHERE file_path = ?").use { statement ->
+                        statement.setString(1, filePath)
+                        statement.executeUpdate()
+                    }
+                    db.prepareStatement("DELETE FROM graph_files WHERE file_path = ?").use { statement ->
+                        statement.setString(1, filePath)
+                        statement.executeUpdate()
+                    }
+                    db.commit()
+                } catch (e: SQLException) {
+                    try {
+                        db.rollback()
+                    } catch (_: SQLException) {
+                        // Keep the original failure.
+                    }
+                    throw e
+                } finally {
+                    db.autoCommit = previousAutoCommit
                 }
                 true
             } catch (e: SQLException) {
@@ -270,19 +436,25 @@ class EmbeddingStore private constructor(
         if (deleted) {
             memoryIndex.removeFile(filePath)
             removeFileStateSnapshot(filePath)
+            removeGraphSnapshot(filePath)
         }
         return deleted
     }
 
     fun deleteFilesNotIn(filePaths: Set<String>) {
-        val stale = fileStates.get().keys.filterNot(filePaths::contains)
+        val stale = (fileStates.get().keys + graphFiles.get().keys)
+            .filterNot(filePaths::contains)
+            .distinct()
         for (path in stale) deleteByFile(path)
     }
 
     fun clear() {
         val cleared = synchronized(dbLock) {
             try {
-                conn().createStatement().use { it.executeUpdate("DELETE FROM indexed_files") }
+                conn().createStatement().use {
+                    it.executeUpdate("DELETE FROM indexed_files")
+                    it.executeUpdate("DELETE FROM graph_files")
+                }
                 true
             } catch (e: SQLException) {
                 log.warn("EmbeddingStore clear failed: ${e.message}")
@@ -292,6 +464,7 @@ class EmbeddingStore private constructor(
         if (cleared) {
             memoryIndex.clear()
             fileStates.set(emptyMap())
+            graphFiles.set(emptyMap())
             synchronized(dbLock) {
                 try {
                     deleteMeta(conn(), DIMENSION_KEY)
@@ -402,8 +575,112 @@ class EmbeddingStore private constructor(
                 )
                 """.trimIndent()
             )
+            statement.execute(
+                """
+                CREATE TABLE IF NOT EXISTS graph_files(
+                    file_path TEXT PRIMARY KEY,
+                    content_hash TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+            statement.execute(
+                """
+                CREATE TABLE IF NOT EXISTS graph_symbols(
+                    id INTEGER PRIMARY KEY,
+                    file_path TEXT NOT NULL,
+                    symbol_key TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    start_line INTEGER NOT NULL,
+                    end_line INTEGER NOT NULL,
+                    UNIQUE(file_path, symbol_key),
+                    FOREIGN KEY(file_path) REFERENCES graph_files(file_path) ON DELETE CASCADE
+                )
+                """.trimIndent()
+            )
+            statement.execute(
+                """
+                CREATE TABLE IF NOT EXISTS graph_edges(
+                    id INTEGER PRIMARY KEY,
+                    source_file TEXT NOT NULL,
+                    from_symbol TEXT NOT NULL,
+                    to_symbol TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    FOREIGN KEY(source_file) REFERENCES graph_files(file_path) ON DELETE CASCADE
+                )
+                """.trimIndent()
+            )
             statement.execute("CREATE INDEX IF NOT EXISTS idx_chunks_file ON code_chunks(file_path)")
             statement.execute("CREATE INDEX IF NOT EXISTS idx_chunks_hash ON code_chunks(code_hash)")
+            statement.execute("CREATE INDEX IF NOT EXISTS idx_graph_symbols_file ON graph_symbols(file_path)")
+            statement.execute("CREATE INDEX IF NOT EXISTS idx_graph_symbols_name ON graph_symbols(name)")
+            statement.execute("CREATE INDEX IF NOT EXISTS idx_graph_edges_source ON graph_edges(source_file)")
+            statement.execute("CREATE INDEX IF NOT EXISTS idx_graph_edges_from ON graph_edges(from_symbol)")
+            statement.execute("CREATE INDEX IF NOT EXISTS idx_graph_edges_to ON graph_edges(to_symbol)")
+        }
+    }
+
+    private fun loadGraphFiles(db: Connection): Map<String, PersistentGraphFile> {
+        val hashes = LinkedHashMap<String, String>()
+        db.createStatement().use { statement ->
+            statement.executeQuery(
+                "SELECT file_path, content_hash FROM graph_files ORDER BY file_path"
+            ).use { rows ->
+                while (rows.next()) hashes[rows.getString(1)] = rows.getString(2)
+            }
+        }
+
+        val symbolsByFile = LinkedHashMap<String, MutableMap<String, GraphSymbol>>()
+        db.createStatement().use { statement ->
+            statement.executeQuery(
+                """
+                SELECT file_path, symbol_key, name, kind, start_line, end_line
+                FROM graph_symbols
+                ORDER BY file_path, id
+                """.trimIndent()
+            ).use { rows ->
+                while (rows.next()) {
+                    val filePath = rows.getString("file_path")
+                    val key = rows.getString("symbol_key")
+                    symbolsByFile.getOrPut(filePath, ::LinkedHashMap)[key] = GraphSymbol(
+                        name = rows.getString("name"),
+                        kind = rows.getString("kind"),
+                        file = filePath,
+                        range = SourceRange(rows.getInt("start_line"), rows.getInt("end_line"))
+                    )
+                }
+            }
+        }
+
+        val edgesByFile = LinkedHashMap<String, MutableList<GraphEdge>>()
+        db.createStatement().use { statement ->
+            statement.executeQuery(
+                """
+                SELECT source_file, from_symbol, to_symbol, kind
+                FROM graph_edges
+                ORDER BY source_file, id
+                """.trimIndent()
+            ).use { rows ->
+                while (rows.next()) {
+                    val filePath = rows.getString("source_file")
+                    val kind = runCatching { EdgeKind.valueOf(rows.getString("kind")) }
+                        .getOrDefault(EdgeKind.REFERENCE)
+                    edgesByFile.getOrPut(filePath, ::mutableListOf).add(
+                        GraphEdge(rows.getString("from_symbol"), rows.getString("to_symbol"), kind)
+                    )
+                }
+            }
+        }
+
+        return hashes.mapValues { (filePath, contentHash) ->
+            PersistentGraphFile(
+                contentHash = contentHash,
+                graph = CodeGraph(
+                    symbols = symbolsByFile[filePath]?.toMap().orEmpty(),
+                    edges = edgesByFile[filePath]?.toList().orEmpty()
+                )
+            )
         }
     }
 
@@ -575,6 +852,25 @@ class EmbeddingStore private constructor(
         }
     }
 
+    private fun updateGraphSnapshot(filePath: String, graphFile: PersistentGraphFile) {
+        while (true) {
+            val current = graphFiles.get()
+            val updated = LinkedHashMap(current)
+            updated[filePath] = graphFile
+            if (graphFiles.compareAndSet(current, updated.toMap())) return
+        }
+    }
+
+    private fun removeGraphSnapshot(filePath: String) {
+        while (true) {
+            val current = graphFiles.get()
+            if (filePath !in current) return
+            val updated = LinkedHashMap(current)
+            updated.remove(filePath)
+            if (graphFiles.compareAndSet(current, updated.toMap())) return
+        }
+    }
+
     override fun dispose() {
         synchronized(dbLock) {
             try {
@@ -586,11 +882,12 @@ class EmbeddingStore private constructor(
         }
         memoryIndex.clear()
         fileStates.set(emptyMap())
+        graphFiles.set(emptyMap())
         warmedUp.set(false)
     }
 
     companion object {
-        private const val SCHEMA_VERSION = 2
+        private const val SCHEMA_VERSION = 3
         private const val PROFILE_KEY = "embedding_profile"
         private const val DIMENSION_KEY = "embedding_dimension"
 

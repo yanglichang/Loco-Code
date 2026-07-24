@@ -18,7 +18,7 @@ LlamaConnectionService  ── 状态机 / 熔断 / 按 backend 路由
         │   FimPromptBuilder  ── Qwen FIM prompt 拼装
         │   ContextTruncator  ── 行边界 + code point 完整截断
         │   ContextBudget     ── prefix/suffix/crossFile/nPredict 预算分配
-        │   CrossFileContextGatherer  ── IMPORTS / SYMBOLS 模式
+        │   CrossFileContextGatherer  ── 轻量 IMPORTS 模式
         │   LlamaClient       ── POST /completion (可取消, 可选 SSE 流式)
         │
         └── DEEPSEEK_API:
@@ -34,16 +34,21 @@ InlineCompletionSuggestion.withFlow  ── ghost text 渐进或一次性展示
 ### 上下文管线
 
 ```
-文件 PSI 树
+项目源文件
     │
-    ├── RAG ── InMemoryVectorIndex (内存) ← EmbeddingStore (SQLite)
-    │           EmbeddingClient → CodeIndexer (增量)
-    │           (内存向量检索, SQLite 持久化与启动预热, 后台增量索引)
+    ├── ProjectFileAnalyzer ── 单次 AST 解析
+    │       ├── RAG chunks + embeddings
+    │       └── Code Graph symbols + edges
     │
-    ├── AST CodeGraph ── TreeSitterParser → AstExtractor → GraphBuilder
-    │                     (AST 解析, 符号表, 调用/继承边)
+    ├── EmbeddingStore (SQLite) ── RAG 与 Graph 持久化项目缓存
+    │       └── InMemoryVectorIndex + CodeGraphService 启动预热
     │
-    ├── CrossFileContextGatherer ── IMPORTS / SYMBOLS 模式
+    ├── 保存后增量更新 / 删除移动全量校准 / 未保存文件内存覆盖
+    │
+    ├── 补全查询 ── 当前方法/类 → Graph BFS 最多 5 层
+    │       └── 与 RAG 相似结果统一排序、去重、按预算注入
+    │
+    ├── CrossFileContextGatherer ── IMPORTS 模式
     │
     ├── ContextTruncator ── 按 budget 截断, 保持行边界
     │
@@ -205,7 +210,7 @@ Settings → Tools → LLM Idea Completion:
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
-| Completion mode | `MULTI_LINE` | SINGLE_LINE / MULTI_LINE |
+| Completion strategy | `SMART` | 自动判断单行/多行，也可开发者强制覆盖 |
 | Max new lines | `64` | 补全结果最大行数 |
 | 文件元信息 | ✅ | 在 prompt 中加入文件名/语言 ID |
 | Prompt 缓存 | ❌ | llama.cpp cache_prompt |
@@ -215,15 +220,15 @@ Settings → Tools → LLM Idea Completion:
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
-| Cross-file context | `NONE` | NONE / IMPORTS / SYMBOLS |
+| Cross-file context | `NONE` | NONE / IMPORTS；旧 SYMBOLS 自动迁移到 Code Graph |
 | Cross-file max chars | `2000` | 跨文件片段总字符上限 |
 
 ### AST 代码图
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
-| 启用代码图 | ❌ | 开启后按文件解析 AST 构建符号调用图 |
-| 图上下文字符上限 | `1500` | 相关符号格式化后注入 prompt 的字符上限 |
+| 启用代码图 | ❌ | 开启后从持久化项目缓存查询调用图 |
+| 图上下文字符上限 | `1000` | 相关代码注入 prompt 的字符上限 |
 
 ### RAG
 

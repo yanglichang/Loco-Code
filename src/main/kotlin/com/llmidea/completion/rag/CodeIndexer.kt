@@ -6,8 +6,6 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiManager
-import com.llmidea.completion.ast.AstNode
-import com.llmidea.completion.ast.TreeSitterParser
 import com.llmidea.completion.conn.LlamaConnectionService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -39,8 +37,6 @@ object CodeIndexer {
     /** 每文件最多索引的块数。 */
     private const val MAX_CHUNKS_PER_FILE = 50
 
-    /** 无方法时按行分块的行数。 */
-    private const val FALLBACK_CHUNK_LINES = 50
     private const val EMBEDDING_READY_ATTEMPTS = 20
     private const val EMBEDDING_READY_RETRY_MILLIS = 500L
 
@@ -97,8 +93,10 @@ object CodeIndexer {
         indicator: ProgressIndicator,
         embeddingClient: EmbeddingClient,
         store: EmbeddingStore,
+        includeEmbeddings: Boolean = true,
         force: Boolean = false
     ): Boolean {
+        val startedAt = System.nanoTime()
         indicator.isIndeterminate = false
         indicator.text = "加载代码索引…"
         if (!store.isWarmedUp()) {
@@ -110,10 +108,28 @@ object CodeIndexer {
         }
 
         val files = collectSourceFiles(project)
+        log.info(
+            "project_cache.build phase=start files=${files.size} force=$force " +
+                "embeddings=$includeEmbeddings"
+        )
         currentCoroutineContext().ensureActive()
         if (indicator.isCanceled) return false
         store.deleteFilesNotIn(files.mapTo(mutableSetOf()) { it.path })
-        return indexFiles(project, files, indicator, embeddingClient, store, force)
+        val success = indexFiles(
+            project,
+            files,
+            indicator,
+            embeddingClient,
+            store,
+            includeEmbeddings,
+            force
+        )
+        log.info(
+            "project_cache.build phase=done outcome=${if (success) "success" else "partial"} " +
+                "files=${files.size} graphFiles=${store.graphFiles().size} " +
+                "chunks=${store.chunkCount()} totalMs=${elapsedMillis(startedAt)}"
+        )
+        return success
     }
 
     /**
@@ -125,6 +141,7 @@ object CodeIndexer {
         indicator: ProgressIndicator,
         embeddingClient: EmbeddingClient,
         store: EmbeddingStore,
+        includeEmbeddings: Boolean = true,
         force: Boolean = false
     ): Boolean {
         indicator.isIndeterminate = false
@@ -140,7 +157,16 @@ object CodeIndexer {
             indicator.text2 = vfile.path
 
             try {
-                if (indexFile(project, vfile, indicator, embeddingClient, store, force)) {
+                if (indexFile(
+                        project,
+                        vfile,
+                        indicator,
+                        embeddingClient,
+                        store,
+                        includeEmbeddings,
+                        force
+                    )
+                ) {
                     succeeded++
                 } else {
                     if (indicator.isCanceled) return false
@@ -167,8 +193,10 @@ object CodeIndexer {
         indicator: ProgressIndicator,
         embeddingClient: EmbeddingClient,
         store: EmbeddingStore,
+        includeEmbeddings: Boolean,
         force: Boolean
     ): Boolean {
+        val startedAt = System.nanoTime()
         val languageId = languageIdFor(vfile) ?: return true
         val filePath = vfile.path
         if (vfile.length > MAX_FILE_BYTES) {
@@ -178,7 +206,9 @@ object CodeIndexer {
         val fileSize = vfile.length
         val modifiedAt = vfile.timeStamp
         val previousState = store.fileState(filePath)
-        if (!shouldReadFile(previousState, fileSize, modifiedAt, force)) {
+        val previousGraph = store.graphFile(filePath)
+        if (!shouldReadFile(previousState, fileSize, modifiedAt, force) && previousGraph != null) {
+            log.debug("project_cache.file outcome=unchanged path=$filePath")
             return true
         }
 
@@ -197,7 +227,14 @@ object CodeIndexer {
             contentHash = contentHash,
             language = languageId
         )
+        if (!force && previousGraph?.contentHash == contentHash && !includeEmbeddings) {
+            return true
+        }
         if (!force && previousState?.contentHash == contentHash) {
+            if (previousGraph?.contentHash != contentHash) {
+                val artifact = ProjectFileAnalyzer.analyze(source, filePath, languageId)
+                if (!store.replaceGraphFile(filePath, contentHash, artifact.graph)) return false
+            }
             currentCoroutineContext().ensureActive()
             if (indicator.isCanceled) return false
             return store.updateFileState(state)
@@ -205,9 +242,20 @@ object CodeIndexer {
 
         currentCoroutineContext().ensureActive()
         if (indicator.isCanceled) return false
-        val chunks = chunkFile(source, filePath, languageId).take(MAX_CHUNKS_PER_FILE)
+        val artifact = ProjectFileAnalyzer.analyze(source, filePath, languageId)
+        val graphStored = store.replaceGraphFile(filePath, contentHash, artifact.graph)
+        val chunks = artifact.chunks.take(MAX_CHUNKS_PER_FILE)
+        if (!includeEmbeddings) {
+            val ragCleared = store.deleteRagByFile(filePath)
+            log.info(
+                "project_cache.file outcome=${if (graphStored && ragCleared) "graph_updated" else "error"} " +
+                    "language=$languageId symbols=${artifact.graph.symbols.size} " +
+                    "edges=${artifact.graph.edges.size} embeddings=false totalMs=${elapsedMillis(startedAt)}"
+            )
+            return graphStored && ragCleared
+        }
         if (chunks.isEmpty()) {
-            return store.deleteByFile(filePath)
+            return store.deleteRagByFile(filePath) && graphStored
         }
 
         val vectors = if (force) {
@@ -237,7 +285,13 @@ object CodeIndexer {
         val entries = assembleCompleteFileEntries(chunks, vectors) ?: return false
         currentCoroutineContext().ensureActive()
         if (indicator.isCanceled) return false
-        return store.replaceFile(state, entries)
+        val stored = store.replaceFile(state, entries) && graphStored
+        log.info(
+            "project_cache.file outcome=${if (stored) "updated" else "error"} language=$languageId " +
+                "symbols=${artifact.graph.symbols.size} edges=${artifact.graph.edges.size} " +
+                "chunks=${entries.size} embeddings=true totalMs=${elapsedMillis(startedAt)}"
+        )
+        return stored
     }
 
     private suspend fun embedForIndex(client: EmbeddingClient, text: String): EmbeddingResponse {
@@ -286,63 +340,6 @@ object CodeIndexer {
     }
 
     /**
-     * 对文件文本分块。
-     * 优先按 AST 方法/类边界切分;无方法时按行数分块。
-     */
-    private fun chunkFile(source: String, filePath: String, languageId: String): List<CodeChunk> {
-        val nodes = TreeSitterParser.parseSource(source, languageId)
-
-        // 提取方法和类节点,按行范围分块
-        val methodNodes = nodes.filterIsInstance<AstNode.MethodNode>().sortedBy { it.range.startLine }
-        if (methodNodes.isNotEmpty()) {
-            return methodNodes.mapIndexed { _, m ->
-                val code = extractLines(source, m.range.startLine, m.range.endLine)
-                CodeChunk(
-                    filePath = filePath,
-                    symbol = if (m.className != null) "${m.className}.${m.name}" else m.name,
-                    summary = null,
-                    code = code,
-                    lineStart = m.range.startLine,
-                    lineEnd = m.range.endLine,
-                    language = languageId
-                )
-            }
-        }
-
-        // 退化:按行数分块
-        val lines = source.lines()
-        val chunks = mutableListOf<CodeChunk>()
-        var start = 0
-        while (start < lines.size) {
-            val end = minOf(start + FALLBACK_CHUNK_LINES - 1, lines.size - 1)
-            val code = lines.subList(start, end + 1).joinToString("\n")
-            if (code.isNotBlank()) {
-                chunks.add(CodeChunk(
-                    filePath = filePath,
-                    symbol = null,
-                    summary = null,
-                    code = code,
-                    lineStart = start,
-                    lineEnd = end,
-                    language = languageId
-                ))
-            }
-            start = end + 1
-        }
-        return chunks
-    }
-
-    /**
-     * 从源码文本中提取 [startLine, endLine] 行(0-based)。
-     */
-    private fun extractLines(source: String, startLine: Int, endLine: Int): String {
-        val lines = source.lines()
-        val s = startLine.coerceIn(0, lines.lastIndex)
-        val e = endLine.coerceIn(s, lines.lastIndex)
-        return lines.subList(s, e + 1).joinToString("\n")
-    }
-
-    /**
      * 收集项目中所有可索引的源文件。
      * ProjectFileIndex 只遍历 content roots,自动跳过 excluded/build/library 目录。
      */
@@ -364,4 +361,7 @@ object CodeIndexer {
         val ext = SUPPORTED_EXTENSIONS.entries.find { fileName.endsWith(it.key) }
         return ext?.value
     }
+
+    private fun elapsedMillis(startedAtNanos: Long): Long =
+        (System.nanoTime() - startedAtNanos) / 1_000_000
 }

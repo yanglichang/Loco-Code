@@ -6,7 +6,8 @@ import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.project.Project
 import com.intellij.psi.PsiFile
 import com.intellij.util.concurrency.AppExecutorUtil
-import com.llmidea.completion.ast.TreeSitterParser
+import com.llmidea.completion.rag.PersistentGraphFile
+import com.llmidea.completion.rag.ProjectFileAnalyzer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -36,8 +37,9 @@ class CodeGraphService : Disposable {
     private val refreshLock = Any()
     private val graphLock = Any()
 
-    /** 文件路径 → 该文件的局部图和对应文档版本。 */
-    private val fileGraphs = ConcurrentHashMap<String, CodeGraph>()
+    /** SQLite 加载的磁盘基础图，以及未保存文档产生的内存覆盖图。 */
+    private val persistentFileGraphs = ConcurrentHashMap<String, CodeGraph>()
+    private val liveFileGraphs = ConcurrentHashMap<String, CodeGraph>()
     private val fileGraphStamps = ConcurrentHashMap<String, Long>()
 
     /** 文件路径 → 已调度但尚未完成的目标版本。 */
@@ -57,13 +59,39 @@ class CodeGraphService : Disposable {
         maxChars: Int
     ): GraphContextResult {
         if (filePath.isBlank() || maxChars <= 0) return GraphContextResult("", false)
-        val fileGraph = fileGraphs[filePath] ?: return GraphContextResult("", false)
+        val fileGraph = liveFileGraphs[filePath] ?: persistentFileGraphs[filePath]
+            ?: return GraphContextResult("", false)
         val currentSymbol = findContainingSymbol(fileGraph, currentLine)
             ?: return GraphContextResult("", true)
         val globalGraph = cachedGlobalGraph ?: fileGraph
-        val related = globalGraph.expandFrom(currentSymbol, maxDepth = 1, maxResults = 5)
+        val related = globalGraph.expandFrom(
+            currentSymbol,
+            maxDepth = MAX_GRAPH_DEPTH,
+            maxResults = MAX_GRAPH_CANDIDATES
+        )
         if (related.isEmpty()) return GraphContextResult("", true)
-        return GraphContextResult(GraphBuilder.formatSymbols(related, maxChars), true)
+        return GraphContextResult(
+            GraphBuilder.formatSymbols(related, maxChars),
+            true,
+            related.map(GraphSymbol::name)
+        )
+    }
+
+    /**
+     * 用持久化项目缓存原子替换磁盘基础图。
+     *
+     * 持久化刷新通常意味着文件已保存或发生了外部批量变更，因此同时丢弃旧
+     * live 覆盖层。仍在编辑的文件会在下一次补全调度中重新生成覆盖层，避免
+     * 旧内存图永久遮住 Git 切换、移动或外部修改后的磁盘图。
+     */
+    fun loadPersistentGraphs(files: Map<String, PersistentGraphFile>) {
+        synchronized(graphLock) {
+            persistentFileGraphs.clear()
+            persistentFileGraphs.putAll(files.mapValues { it.value.graph })
+            liveFileGraphs.clear()
+            fileGraphStamps.clear()
+            rebuildGlobalGraph()
+        }
     }
 
     /**
@@ -120,8 +148,9 @@ class CodeGraphService : Disposable {
         val refreshStartedAt = System.nanoTime()
         val snapshot = readSourceSnapshot(psiFile, filePath, expectedStamp) ?: return
         val parseStartedAt = System.nanoTime()
-        val nodes = TreeSitterParser.parseSource(snapshot.source, languageId)
-        val fileGraph = GraphBuilder.build(nodes, filePath)
+        val fileGraph = ProjectFileAnalyzer
+            .analyze(snapshot.source, filePath, languageId)
+            .graph
         val parseMs = elapsedMillis(parseStartedAt)
 
         val currentStamp = readCurrentStamp(psiFile)
@@ -198,11 +227,18 @@ class CodeGraphService : Disposable {
     /** 集中更新局部图与全局快照；internal 便于验证缓存热路径。 */
     internal fun cacheGraph(filePath: String, modificationStamp: Long, fileGraph: CodeGraph) {
         synchronized(graphLock) {
-            fileGraphs[filePath] = fileGraph
+            liveFileGraphs[filePath] = fileGraph
             fileGraphStamps[filePath] = modificationStamp
             // merge 也留在后台刷新任务中，补全热路径只读 volatile 快照。
-            cachedGlobalGraph = GraphBuilder.merge(fileGraphs.values.toList())
+            rebuildGlobalGraph()
         }
+    }
+
+    private fun rebuildGlobalGraph() {
+        val merged = LinkedHashMap<String, CodeGraph>(persistentFileGraphs.size + liveFileGraphs.size)
+        merged.putAll(persistentFileGraphs)
+        merged.putAll(liveFileGraphs)
+        cachedGlobalGraph = GraphBuilder.merge(merged.values.toList())
     }
 
     fun clear() {
@@ -212,7 +248,8 @@ class CodeGraphService : Disposable {
             scheduledStamps.clear()
         }
         synchronized(graphLock) {
-            fileGraphs.clear()
+            persistentFileGraphs.clear()
+            liveFileGraphs.clear()
             fileGraphStamps.clear()
             cachedGlobalGraph = null
         }
@@ -228,6 +265,8 @@ class CodeGraphService : Disposable {
 
     companion object {
         private const val GRAPH_REFRESH_DELAY_MILLIS = 1_000L
+        private const val MAX_GRAPH_DEPTH = 5
+        private const val MAX_GRAPH_CANDIDATES = 50
 
         fun getInstance(project: Project): CodeGraphService = project.getService(CodeGraphService::class.java)
     }
@@ -241,5 +280,6 @@ class CodeGraphService : Disposable {
 
 data class GraphContextResult(
     val context: String,
-    val cacheHit: Boolean
+    val cacheHit: Boolean,
+    val relatedSymbols: List<String> = emptyList()
 )

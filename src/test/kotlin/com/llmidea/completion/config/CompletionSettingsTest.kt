@@ -2,6 +2,7 @@ package com.llmidea.completion.config
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class CompletionSettingsTest {
 
@@ -39,5 +40,18 @@ class CompletionSettingsTest {
         settings.normalize()
 
         assertEquals(CompletionSettings.SMART_MODE, settings.completionStrategy)
+    }
+
+    @Test
+    fun `normalize migrates legacy symbols mode to graph and imports`() {
+        val settings = CompletionSettings().apply {
+            crossFileContext = CompletionSettings.SYMBOLS_CROSS_FILE_MODE
+            graphEnabled = false
+        }
+
+        settings.normalize()
+
+        assertEquals(CompletionSettings.IMPORTS_CROSS_FILE_MODE, settings.crossFileContext)
+        assertTrue(settings.graphEnabled)
     }
 }

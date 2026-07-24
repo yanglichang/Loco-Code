@@ -132,17 +132,23 @@ object TreeSitterParser {
         val json = TreeSitterBridge.parse(source, languageId) ?: return emptyList()
         val root = TreeSitterBridge.parseJson(json) ?: return emptyList()
         val nodes = mutableListOf<AstNode>()
-        extractNodes(root, languageId, nodes)
-        return nodes
+        extractNodes(root, languageId, nodes, currentClass = null)
+        return nodes.distinct()
     }
 
     /**
      * 从 TsNode 树递归提取 AstNode。
      * 映射 tree-sitter 节点类型 → AstNode 类型(跨语言通用)。
      */
-    private fun extractNodes(node: TreeSitterBridge.TsNode, languageId: String, out: MutableList<AstNode>) {
+    private fun extractNodes(
+        node: TreeSitterBridge.TsNode,
+        languageId: String,
+        out: MutableList<AstNode>,
+        currentClass: String?
+    ) {
         val type = node.type ?: return
         val range = SourceRange(node.startRow, node.endRow)
+        var childClass = currentClass
 
         // 类定义
         if (type.contains("class") && type.contains("declaration") ||
@@ -153,7 +159,10 @@ object TreeSitterParser {
         ) {
             val name = extractNodeName(node, languageId)
             val superclass = extractSuperclass(node, languageId)
-            out.add(AstNode.ClassNode(name, superclass, emptyList(), range))
+            if (name.isNotBlank()) {
+                out.add(AstNode.ClassNode(name, superclass, emptyList(), range))
+                childClass = name
+            }
         }
         // 方法定义
         else if (type.contains("method") && (type.contains("declaration") || type.contains("definition")) ||
@@ -163,7 +172,9 @@ object TreeSitterParser {
         ) {
             val name = extractNodeName(node, languageId)
             val params = extractParams(node)
-            out.add(AstNode.MethodNode(name, null, params, range))
+            if (name.isNotBlank()) {
+                out.add(AstNode.MethodNode(name, currentClass, params, range))
+            }
         }
         // 字段定义
         else if (type.contains("field") && (type.contains("declaration") || type.contains("definition")) ||
@@ -171,7 +182,15 @@ object TreeSitterParser {
             type.contains("variable") && type.contains("declaration")
         ) {
             val name = extractNodeName(node, languageId)
-            out.add(AstNode.FieldNode(name, null, null, range))
+            if (name.isNotBlank()) {
+                out.add(AstNode.FieldNode(name, currentClass, null, range))
+            }
+        }
+        // 方法/函数调用。保留接收者文本时，GraphBuilder 会取最后一段方法名。
+        else if (isCallNode(type)) {
+            extractCallName(node)?.let { callee ->
+                out.add(AstNode.CallNode(callee, range))
+            }
         }
         // import 语句
         else if (type.contains("import") || type.contains("include") || type.contains("using")) {
@@ -182,7 +201,38 @@ object TreeSitterParser {
         }
 
         // 递归子节点
-        node.children?.forEach { extractNodes(it, languageId, out) }
+        node.children?.forEach { extractNodes(it, languageId, out, childClass) }
+    }
+
+    private fun isCallNode(type: String): Boolean {
+        return type == "call_expression" ||
+            type == "call" ||
+            type == "method_invocation" ||
+            type == "invocation_expression" ||
+            type == "function_call_expression"
+    }
+
+    private fun extractCallName(node: TreeSitterBridge.TsNode): String? {
+        val directIdentifier = node.children.orEmpty()
+            .asSequence()
+            .filter { child ->
+                val type = child.type.orEmpty()
+                type == "identifier" ||
+                    type == "field_identifier" ||
+                    type == "simple_identifier" ||
+                    type == "attribute"
+            }
+            .mapNotNull { it.text?.trim() }
+            .lastOrNull { it.isNotBlank() }
+        if (directIdentifier != null) return directIdentifier.substringAfterLast('.')
+
+        val prefix = node.text
+            ?.substringBefore('(')
+            ?.trim()
+            ?.substringAfterLast(' ')
+            ?.substringAfterLast('.')
+            ?.takeIf { it.matches(Regex("""[A-Za-z_]\w*""")) }
+        return prefix
     }
 
     /**
@@ -193,7 +243,7 @@ object TreeSitterParser {
         // 优先找 type 含 "name" 或 "identifier" 的子节点
         node.children?.forEach { child ->
             val ct = child.type ?: return@forEach
-            if (ct == "identifier" || ct == "type_identifier" || ct.contains("name")) {
+            if (ct.endsWith("identifier") || ct.contains("name")) {
                 return child.text?.trim() ?: ""
             }
         }
