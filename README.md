@@ -1,7 +1,21 @@
 # LLM Idea Completion
 
 基于 llama.cpp 本地推理或 DeepSeek API 的 JetBrains IDE 内联代码补全插件。
-在编辑器光标处给出灰色 ghost text，支持多后端、流式输出、跨文件上下文、AST 代码图、RAG 增量索引。
+在编辑器光标处给出灰色 ghost text，支持智能单行/多行补全、流式输出，以及
+由 RAG 与 Code Graph 共同驱动的持久化项目上下文。
+
+当前版本：`0.4.0`
+
+## 主要能力
+
+- 自动判断本次应该补单行还是多行，也可在开发者设置中强制覆盖。
+- 本地 llama.cpp 与 DeepSeek API 共用同一套补全、清洗和项目上下文流程。
+- 一个「构建项目缓存」按钮同时构建 RAG 代码块与 Code Graph。
+- Graph 持久化到 SQLite，项目打开时只做一次内存预热。
+- 文件保存后增量更新；删除、移动、重命名和 Git 批量切换自动校准。
+- 补全时从当前方法或类出发查询调用图，双向递归最多 5 层。
+- Graph 与 RAG 结果合并打分、去重后再按上下文预算发送给模型。
+- 补全热路径不访问 SQLite，也不执行跨文件 `PsiReference.resolve`。
 
 ## 架构
 
@@ -73,10 +87,8 @@ InlineCompletionSuggestion.withFlow  ── ghost text 渐进或一次性展示
 
 ### 云端 (DeepSeek API)
 
-| 模型 | 价格 (输入/输出, 每百万 token) | 特点 |
-|------|-------------------------------|------|
-| `deepseek-v4-flash` | $0.14 / $0.28 | 便宜，补全够用 |
-| `deepseek-v4-pro` | $0.435 / $0.87 | 3 倍价，推理更强 |
+默认模型名为 `deepseek-v4-flash`，可在高级设置中改成 API 端点实际支持的 FIM 模型。
+README 不固定记录云端价格，具体可用模型和计费以服务提供方为准。
 
 ## 环境要求
 
@@ -84,6 +96,13 @@ InlineCompletionSuggestion.withFlow  ── ghost text 渐进或一次性展示
 - Gradle 8.10.2 (仓库自带 wrapper)
 - IntelliJ Platform 2023.3+ (sinceBuild=233, untilBuild=261.*)
 - 本地 llama.cpp server 或 DeepSeek API Key
+
+## 安装
+
+1. 执行 `.\gradlew.bat build` 和 `.\gradlew.bat buildPlugin`，或者使用已经生成的 ZIP。
+2. 在 JetBrains IDE 中打开 Settings → Plugins。
+3. 点击齿轮菜单 → Install Plugin from Disk。
+4. 选择 `build/distributions/idea-completion-plugin-0.4.0.zip` 并重启 IDE。
 
 ## 构建
 
@@ -97,7 +116,9 @@ InlineCompletionSuggestion.withFlow  ── ghost text 渐进或一次性展示
 
 ### 系统要求
 
-插件需要 `llama-server` 可执行文件（[llama.cpp](https://github.com/ggml-org/llama.cpp) 构建产物）用于代码补全和 RAG embedding。插件会自动按以下顺序查找：
+本地补全或 RAG embedding 需要 `llama-server` 可执行文件
+（[llama.cpp](https://github.com/ggml-org/llama.cpp) 构建产物）。只使用 DeepSeek API
+且关闭项目上下文时不需要本地 llama-server。插件会自动按以下顺序查找：
 
 1. 启动脚本同目录
 2. 启动脚本的 `cd` 工作目录（解析 `.bat`/`.cmd`）
@@ -138,18 +159,88 @@ start "llama-server" /B llama-server --model C:\models\qwen.gguf --port 8080 --c
 
 启用 RAG 后，插件自动提取内置 35MB 的 `bge-small` 模型并启动 embedding server（默认 8089 端口），无需手动配置。
 
-## 使用
+## 快速开始
 
-1. 配置后端：Settings → Tools → LLM Idea Completion
-2. 选择 **LLAMA_CPP**（本地）或 **DEEPSEEK_API**（云端）
-3. 填写对应连接参数，点击「测试连接」
-4. 打开代码文件，正常打字自动触发补全
+1. 打开 Settings → Tools → LLM Idea Completion。
+2. 选择 **本地模型** 或 **DeepSeek API**，填写连接参数并点击「测试连接」。
+3. 补全范围默认自动判断单行或多行，无需手动切换。
+4. 需要项目级代码理解时，勾选「使用项目上下文（推荐）」。
+5. 第一次使用当前项目时点击「构建项目缓存」；完成后无需重复手动构建。
+6. 打开代码文件正常输入，或用 `Alt+\` 立即请求一次补全。
 
 | 快捷键 | 功能 |
 |--------|------|
 | `Alt+\` | 手动请求新建议 (DirectCall，跳过防抖) |
 | `Tab` | 接受当前 ghost text |
 | `Esc` | 取消/隐藏当前 ghost text |
+
+## 项目缓存
+
+### 第一次构建
+
+「构建项目缓存」会遍历项目内容根目录中的受支持源码。每个文件只解析一次 AST，
+然后同时生成：
+
+- RAG 代码块与 embedding；
+- Code Graph 的类、方法、字段、调用和继承关系。
+
+Graph 与 RAG 保存在同一个项目级 SQLite 数据库中。Embedding 服务暂时不可用时，
+Graph 仍会独立提交，普通补全也会继续工作。
+
+### 自动更新
+
+| 变化 | 更新行为 |
+|------|----------|
+| 普通保存 | 750ms 合并防抖后，只重建发生变化的文件 |
+| 未保存编辑 | 输入空闲后生成内存 Graph 覆盖层，不写 SQLite |
+| 删除文件 | 同时删除该文件的 RAG 和 Graph 缓存 |
+| 移动或重命名 | 执行项目校准，移除旧路径并写入新路径 |
+| Git checkout/pull 等批量变化 | 合并事件后执行一次项目校准 |
+| 项目重新打开 | 从 SQLite 预热到内存，不重新解析未变化源码 |
+
+增量判断依次使用文件元数据、内容 Hash 和 chunk Hash。未变化文件完全跳过；
+代码块未变化时复用原 embedding。
+
+### 补全查询流程
+
+```text
+当前光标
+  → 定位当前方法或类
+  → 查询 Code Graph（双向 BFS，最多 5 层，循环去重）
+  → 从内存符号倒排表取得相关代码块
+  → 与 RAG 相似代码合并打分
+  → 按文件与行范围去重
+  → 按字符预算放入 Prompt
+```
+
+Graph 命中会获得额外相关度加权；同一个代码块同时被 Graph 和 RAG 命中时只发送一次。
+这条热路径只读内存快照，不查询 SQLite。
+
+### 缓存位置与重建时机
+
+数据库位于 IntelliJ system 目录下的：
+
+```text
+llmidea-rag/{project.locationHash}/index.db
+```
+
+正常使用依靠自动增量更新。只有以下情况建议点击「重建项目缓存」：
+
+- 第一次为项目启用项目上下文；
+- 大规模切换分支后发现缓存统计明显异常；
+- 修改 embedding 模型、端口或索引配置后需要重新生成向量；
+- 日志持续显示项目缓存部分失败。
+
+### 本地模型与云端模型的数据
+
+两种后端使用相同的 prefix、suffix、imports、RAG 和 Graph 项目上下文。
+区别仅在传输格式：
+
+- llama.cpp：拼成 Qwen FIM Prompt 后发送到 `/completion`；
+- DeepSeek API：prefix/suffix 分字段发送到 `/beta/completions`。
+
+因此启用云端后端时，选中的项目代码上下文会发送到 API 服务。API Key 保存在
+JetBrains PasswordSafe/系统 keystore 中，不写入插件 XML，也不会出现在日志里。
 
 ## 连接状态
 
@@ -165,38 +256,64 @@ IDE 右下角状态栏显示连接状态：
 
 连续失败 3 次后熔断，指数退避 (2s → 60s)。点击状态栏可解除熔断或打开设置。
 
+## 日志与延迟排查
+
+通过 Help → Show Log in Explorer/Finder 打开 `idea.log`。日志不会记录代码正文、
+补全响应正文或 API Key，可以按下面的标记过滤：
+
+| 标记 | 用途 |
+|------|------|
+| `completion.trace` | 一次补全从触发、范围判断、上下文准备到完成的总链路 |
+| `project_cache.build` | 全量项目缓存的开始、结束、文件数和总耗时 |
+| `project_cache.file` | 单文件 Graph/RAG 更新结果、符号数、边数、chunk 数和耗时 |
+| `graph.refresh` | 未保存文档的内存 Graph 刷新、过期丢弃和解析耗时 |
+
+重点看 `completion.trace ... phase=context` 中的 `snapshotMs`、`crossFileMs`、
+`ragLookupMs`、`graphLookupMs`、`prepMs`，以及最终 `totalMs`。如果
+`prepMs` 很低但 `totalMs` 很高，瓶颈通常在模型推理或网络；如果
+`graphLookupMs` 持续偏高，则需要检查项目缓存规模和 Graph 命中数量。
+
 ## 配置
 
 Settings → Tools → LLM Idea Completion:
+
+普通用户只需要关注：后端、连接信息、补全范围、响应偏好、项目上下文开关、
+「构建项目缓存」和「测试连接」。Temperature、字符预算、RAG/Graph 细分项、
+Embedding 端口等实现参数默认隐藏在开发者设置中。
 
 ### 连接
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
-| 后端 | `LLAMA_CPP` | LLAMA_CPP / DEEPSEEK_API |
+| 后端 | `本地模型` | 本地 llama.cpp / DeepSeek API |
 | Server URL | `http://127.0.0.1:8080` | llama.cpp server 地址 |
 | API Key | (空) | DeepSeek API Key (走系统 keystore) |
 | API Base URL | `https://api.deepseek.com` | DeepSeek API 地址 |
 | API 模型 | `deepseek-v4-flash` | DeepSeek 模型名 |
-| Model alias | `qwen-7b-coder` | 仅显示用 |
-| Model variant | `base` | base / instruct |
 
-### 生成参数
+### 普通用户选项
+
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
+| 启用 LLM 补全 | ✅ | 补全总开关 |
+| 打字时自动触发 | ✅ | 关闭后仍可用 `Alt+\` 手动触发 |
+| 响应偏好 | `均衡` | 快速 / 均衡 / 更完整 |
+| 使用项目上下文 | ❌ | 同时启用 RAG、Code Graph 和自动增量更新 |
+
+### 开发者：生成参数
 
 | 字段 | 默认值 | 范围 | 说明 |
 |------|--------|------|------|
 | Temperature | `0.2` | 0.0–2.0 | 采样温度 |
 | n_predict | `128` | 1–4096 | 最大生成 token 数 |
 
-### 触发行为
+### 开发者：触发行为
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
-| 启用 LLM 补全 | ✅ | 总开关 |
-| 打字时自动触发 | ✅ | 关闭后只能用 Alt+\ |
 | Debounce (ms) | `300` | 自动触发防抖 |
 
-### 上下文预算 (字符数)
+### 开发者：上下文预算（字符数）
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
@@ -206,7 +323,7 @@ Settings → Tools → LLM Idea Completion:
 | Max file chars | `200000` | 超过此大小的文件跳过 |
 | Disabled languages | (空) | 逗号分隔语言 ID |
 
-### 补全模式
+### 开发者：补全与输出
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
@@ -216,21 +333,21 @@ Settings → Tools → LLM Idea Completion:
 | Prompt 缓存 | ❌ | llama.cpp cache_prompt |
 | 流式补全 | ❌ | SSE 逐 token 推送 |
 
-### 跨文件上下文
+### 开发者：跨文件上下文
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
 | Cross-file context | `NONE` | NONE / IMPORTS；旧 SYMBOLS 自动迁移到 Code Graph |
 | Cross-file max chars | `2000` | 跨文件片段总字符上限 |
 
-### AST 代码图
+### 开发者：Code Graph
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
 | 启用代码图 | ❌ | 开启后从持久化项目缓存查询调用图 |
 | 图上下文字符上限 | `1000` | 相关代码注入 prompt 的字符上限 |
 
-### RAG
+### 开发者：RAG
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
@@ -254,9 +371,11 @@ src/main/kotlin/com/llmidea/completion/
 │   └── TreeSitterLoader.kt             # 原生库加载器 (.dll/.so/.dylib)
 ├── completion/
 │   ├── LlamaCompletionProvider.kt       # DebouncedInlineCompletionProvider
+│   ├── CompletionScopeClassifier.kt     # 智能单行/多行范围判断
 │   ├── LlamaClient.kt                   # llama.cpp HTTP 客户端 (可取消)
 │   ├── OpenAiFimClient.kt               # DeepSeek API 客户端
 │   ├── FimPromptBuilder.kt              # Qwen FIM prompt 拼装
+│   ├── ProjectContextFormatter.kt       # Graph + RAG 合并排序与去重
 │   ├── CompletionSanitizer.kt           # 结果清洗 (特殊 token / 围栏 / 去重)
 │   ├── ContextBudget.kt                 # 上下文预算分配
 │   ├── ContextTruncator.kt              # 行边界 + code point 截断
@@ -267,6 +386,7 @@ src/main/kotlin/com/llmidea/completion/
 │   ├── CompletionSettings.kt            # @State 持久化配置
 │   ├── CompletionConfigurable.kt        # 设置页 UI
 │   ├── CompletionSettingsValidator.kt   # 配置校验
+│   ├── SettingsUiProfile.kt             # 普通用户配置档位映射
 │   └── ApiKeyStore.kt                   # API Key 安全存储 (PasswordSafe)
 ├── conn/
 │   ├── LlamaConnectionService.kt        # 应用级服务 (状态机 / 熔断 / 路由)
@@ -278,13 +398,14 @@ src/main/kotlin/com/llmidea/completion/
 ├── graph/
 │   ├── CodeGraph.kt                     # 代码图数据模型 (符号 + 边)
 │   ├── GraphBuilder.kt                  # AST → 代码图构建器
-│   └── CodeGraphService.kt              # 应用级服务 (缓存 / 查询)
+│   └── CodeGraphService.kt              # 项目级持久化基座 + 内存覆盖层查询
 └── rag/
     ├── EmbeddingClient.kt               # llama.cpp /embedding HTTP 客户端
     ├── EmbeddingServerRunner.kt          # 内嵌 embedding 进程管理
-    ├── EmbeddingStore.kt                # SQLite 向量存储 (持久化 + 预热)
-    ├── InMemoryVectorIndex.kt           # 内存向量索引 (AtomicReference 按文件分片)
-    ├── CodeIndexer.kt                   # 增量代码索引器 (文件级 all-or-nothing)
+    ├── EmbeddingStore.kt                # RAG + Graph SQLite 项目缓存
+    ├── InMemoryVectorIndex.kt           # 内存向量索引 + 符号倒排表
+    ├── ProjectFileAnalyzer.kt           # 单次 AST → chunks + Graph
+    ├── CodeIndexer.kt                   # 统一项目缓存增量构建器
     ├── RagIndexProfile.kt               # 索引 profile (模型 + 维度 + chunker 版本)
     ├── EmbeddingScheduler.kt            # 优先级调度 (补全 > 查询 > 索引)
     ├── RagProjectIndexService.kt        # 项目级生命周期 (预热 / VFS 监听 / reconcile)
@@ -301,21 +422,29 @@ src/main/kotlin/com/llmidea/completion/
 
 ### 多层上下文管线
 
-从文件 PSI 树出发，经 RAG 向量检索、AST 代码图、跨文件引用收集、行边界截断，最终由 `ApiContextBuilder` 合并为完整 prompt。各层独立开关，按预算分配字符。
+从当前文件 prefix/suffix 出发，加入轻量 imports、RAG 和 Code Graph 项目代码，
+再由 `ContextBudget`、`ContextTruncator` 与 `ApiContextBuilder` 生成最终 Prompt。
+旧版同步 `SYMBOLS` 解析已经移除并迁移到持久化 Graph。
 
 ### AST 代码图
 
-`TreeSitterParser` 通过 JNI 调用原生 tree-sitter 解析 30+ 语言，`GraphBuilder` 构建符号表与调用/继承边，`CodeGraphService` 维护项目级缓存，补全时从光标所在符号出发 BFS 遍历相关符号注入 prompt。
+`TreeSitterParser` 通过 JNI 调用原生 tree-sitter 解析 30+ 语言，无法使用原生库时
+降级到正则提取。`GraphBuilder` 构建符号表与调用/继承边，图谱写入 SQLite；
+`CodeGraphService` 在内存中合并磁盘基座和未保存文件覆盖层。补全查询最多递归
+5 层，并通过 visited 集合终止循环。
 
 ### RAG 增量索引
 
 内置 `bge-small-en-v1.5-q8_0.gguf` 嵌入模型（35MB），`EmbeddingServerRunner` 自动管理 embedding 推理进程。
 
-启动流程：项目打开 → SQLite schema 迁移 → 校验 embedding profile 和向量维度 → 加载向量到 `InMemoryVectorIndex` → 状态 READY。数据库预热不需要 embedding server。
+启动流程：项目打开 → SQLite schema 迁移 → 校验 embedding profile 和向量维度
+→ 同时加载向量与 Graph → 状态 READY。数据库预热不需要 embedding server。
 
 增量判断：大小 + 修改时间相同 → 完全跳过；内容 Hash 相同 → 只更新元数据；内容变化 → 按 chunk Hash 复用旧向量。
 
-补全热路径不访问 SQLite，只读 `RagRetriever` 的格式化缓存，后台 prefetch 查询 embedding 延迟 500ms，让代码补全优先进入模型。
+补全热路径不访问 SQLite，只读 `RagRetriever` 的预计算相似结果、
+`InMemoryVectorIndex` 的符号倒排表和 `CodeGraphService` 的 Graph 快照。
+后台 prefetch 查询 embedding 延迟 500ms，让代码补全优先进入模型。
 
 `EmbeddingScheduler` 定义优先级：本地代码补全 > RAG 查询 embedding > 批量索引 embedding。
 
@@ -333,16 +462,16 @@ src/main/kotlin/com/llmidea/completion/
 
 ## 验证记录
 
-- ✅ `.\gradlew.bat compileKotlin` 通过
-- ✅ `.\gradlew.bat runIde` 沙盒 IDE 启动，插件加载无报错
-- ✅ 手动触发 `Alt+\` 正确走 DirectCall 路径
-- ✅ HTTP 请求可取消，旧响应不污染新文档
-- ✅ 非法配置无法应用，损坏 XML 自动规范化
-- ✅ 特殊 token / 围栏 / 控制字符 / suffix 重复全部清洗
-- ✅ 状态栏显示连接状态，熔断后自动触发不发请求
-- ✅ Tree-sitter JNI 原生解析 + 正则降级双路径
-- ✅ SQLite 向量存储 + 余弦相似度检索 + 内存预热
-- ✅ 增量索引：未修改文件跳过、chunk Hash 复用、文件级 all-or-nothing
-- ✅ 补全热路径 0 SQLite 调用
-- ✅ embedding 查询/索引优先级调度
-- ✅ 核心 FIM、清洗、HTTP、配置、状态、AST、RAG 组件均有自动测试
+0.4.0 发布前验证：
+
+- ✅ `.\gradlew.bat test`：311 项测试通过，0 失败
+- ✅ `.\gradlew.bat build`：编译、插桩、测试与 searchable options 构建通过
+- ✅ `.\gradlew.bat buildPlugin`：生成可安装 ZIP
+- ✅ IC 2023.3.8 沙盒成功加载插件 `0.4.0`
+- ✅ Tree-sitter 原生路径正确保留所属类并生成调用边
+- ✅ Graph SQLite 持久化、重启预热和 embedding profile 变更隔离
+- ✅ 文件删除同时清理 RAG 与 Graph
+- ✅ Graph 5 层边界、反向查询、循环终止和结果去重
+- ✅ Graph 与 RAG 合并排序、重叠代码块去重和严格字符预算
+- ✅ 旧 `SYMBOLS` 配置迁移到 `IMPORTS + Code Graph`
+- ✅ 补全热路径 0 SQLite 调用，符号回取使用内存倒排表
