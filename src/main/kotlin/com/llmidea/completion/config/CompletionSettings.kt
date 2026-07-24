@@ -59,13 +59,17 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
     /** 禁用的语言 ID 列表(逗号分隔,如 "markdown,text")。 */
     var disabledLanguages: String = ""
 
-    /**
-     * 补全模式(第四阶段):
-     *  - `SINGLE_LINE`:遇到单个 `\n` 即停止,只补当前行;
-     *  - `MULTI_LINE`:遇到 `\n\n`(双换行)停止,可补多行块。
-     * 默认 `MULTI_LINE` 与历史行为一致。
-     */
+    /** 旧版补全模式，仅为读取旧 XML 保留；运行期改用 [completionStrategy]。 */
     var completionMode: String = DEFAULT_COMPLETION_MODE
+
+    /**
+     * 补全范围策略：
+     *  - `SMART`：根据光标上下文自动选择单行或多行；
+     *  - `SINGLE_LINE` / `MULTI_LINE`：开发者强制覆盖。
+     *
+     * 这是新增字段，旧配置文件中不存在时会自然使用 SMART，完成无损迁移。
+     */
+    var completionStrategy: String = DEFAULT_COMPLETION_STRATEGY
 
     /**
      * 补全结果最大行数(第四阶段)。
@@ -238,9 +242,15 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
             suffixChars = DEFAULT_SUFFIX_CHARS
         }
 
-        // 第四阶段:补全模式与最大行数规范化。
+        // 旧版字段继续规范化，避免外部损坏 XML；运行期使用 completionStrategy。
         if (completionMode != SINGLE_LINE_MODE && completionMode != MULTI_LINE_MODE) {
             completionMode = DEFAULT_COMPLETION_MODE
+        }
+        if (completionStrategy != SMART_MODE &&
+            completionStrategy != SINGLE_LINE_MODE &&
+            completionStrategy != MULTI_LINE_MODE
+        ) {
+            completionStrategy = DEFAULT_COMPLETION_STRATEGY
         }
         if (maxNewLines < MIN_MAX_NEW_LINES) {
             maxNewLines = MIN_MAX_NEW_LINES
@@ -314,9 +324,11 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
         const val DEFAULT_MAX_FILE_CHARS = 200_000
 
         // 第四阶段:补全模式与最大行数。
+        const val SMART_MODE = "SMART"
         const val SINGLE_LINE_MODE = "SINGLE_LINE"
         const val MULTI_LINE_MODE = "MULTI_LINE"
         const val DEFAULT_COMPLETION_MODE = MULTI_LINE_MODE
+        const val DEFAULT_COMPLETION_STRATEGY = SMART_MODE
         const val DEFAULT_MAX_NEW_LINES = 64
         const val MIN_MAX_NEW_LINES = 1
         const val MAX_MAX_NEW_LINES = 500

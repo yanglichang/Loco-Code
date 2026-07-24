@@ -52,7 +52,7 @@ class CompletionSettingsValidatorTest {
         assertEquals(28000, r.contextChars)
         assertEquals(200000, r.maxFileChars)
         assertEquals("", r.disabledLanguages)
-        assertEquals("MULTI_LINE", r.completionMode)
+        assertEquals("MULTI_LINE", r.completionStrategy)
         assertEquals(64, r.maxNewLines)
         assertEquals("NONE", r.crossFileContext)
         assertEquals(2000, r.crossFileMaxChars)
@@ -63,7 +63,7 @@ class CompletionSettingsValidatorTest {
         val r = validate("https://example.com:443/path", "0.2", "128", "200", "100", "50", "28000", "200000", "",
             "SINGLE_LINE", "32", "IMPORTS", "1000")
         assertEquals("https://example.com:443/path", r.serverUrl)
-        assertEquals("SINGLE_LINE", r.completionMode)
+        assertEquals("SINGLE_LINE", r.completionStrategy)
         assertEquals(32, r.maxNewLines)
         assertEquals("IMPORTS", r.crossFileContext)
         assertEquals(1000, r.crossFileMaxChars)
@@ -203,13 +203,22 @@ class CompletionSettingsValidatorTest {
         assertTrue(r.disabledLanguages.contains("text"))
     }
 
-    // ===== 第四阶段:补全模式与最大行数校验 =====
+    // ===== 智能补全策略与最大行数校验 =====
+
+    @Test
+    fun `smart completion strategy accepted`() {
+        val r = validate(
+            "http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
+            "SMART", "64", "NONE", "2000"
+        )
+        assertEquals("SMART", r.completionStrategy)
+    }
 
     @Test
     fun `single line mode accepted`() {
         val r = validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
             "SINGLE_LINE", "8", "NONE", "2000")
-        assertEquals("SINGLE_LINE", r.completionMode)
+        assertEquals("SINGLE_LINE", r.completionStrategy)
         assertEquals(8, r.maxNewLines)
     }
 
@@ -217,7 +226,7 @@ class CompletionSettingsValidatorTest {
     fun `multi line mode accepted`() {
         val r = validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
             "MULTI_LINE", "64", "NONE", "2000")
-        assertEquals("MULTI_LINE", r.completionMode)
+        assertEquals("MULTI_LINE", r.completionStrategy)
     }
 
     @Test
@@ -226,7 +235,7 @@ class CompletionSettingsValidatorTest {
             validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
                 "FULL_LINE", "64", "NONE", "2000")
         }
-        assertTrue(e.message!!.contains("Completion mode"))
+        assertTrue(e.message!!.contains("Completion strategy"))
     }
 
     @Test
@@ -235,7 +244,7 @@ class CompletionSettingsValidatorTest {
             validate("http://h:1", "0.0", "64", "300", "6000", "2000", "28000", "200000", "",
                 "single_line", "64", "NONE", "2000")
         }
-        assertTrue(e.message!!.contains("Completion mode"))
+        assertTrue(e.message!!.contains("Completion strategy"))
     }
 
     @Test

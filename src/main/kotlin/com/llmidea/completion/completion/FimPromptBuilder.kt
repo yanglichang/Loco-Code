@@ -135,9 +135,13 @@ object FimPromptBuilder {
         settings: CompletionSettings,
         includeRag: Boolean,
         includeGraph: Boolean,
-        includeCrossFile: Boolean
+        includeCrossFile: Boolean,
+        nPredict: Int = settings.nPredict
     ): OptionalContextBudgetAllocation {
-        val budget = ContextBudget.totalBudget(settings.contextChars, nPredictReserveChars(settings))
+        val budget = ContextBudget.totalBudget(
+            settings.contextChars,
+            (nPredict * 4).coerceAtLeast(0)
+        )
         return ContextBudget.allocateWithOptionalContexts(
             ragWant = if (includeRag) settings.ragMaxChars else 0,
             graphWant = if (includeGraph) settings.graphMaxChars else 0,

@@ -31,14 +31,18 @@ class SettingsUiProfileTest {
     }
 
     @Test
-    fun `friendly labels map to completion modes`() {
+    fun `friendly labels map to completion strategies`() {
+        assertEquals(
+            CompletionSettings.SMART_MODE,
+            SettingsUiLabels.completionStrategyValue(SettingsUiLabels.SMART_STRATEGY)
+        )
         assertEquals(
             CompletionSettings.SINGLE_LINE_MODE,
-            SettingsUiLabels.completionModeValue(SettingsUiLabels.SINGLE_LINE)
+            SettingsUiLabels.completionStrategyValue(SettingsUiLabels.FORCE_SINGLE_LINE)
         )
         assertEquals(
             CompletionSettings.MULTI_LINE_MODE,
-            SettingsUiLabels.completionModeValue(SettingsUiLabels.MULTI_LINE)
+            SettingsUiLabels.completionStrategyValue(SettingsUiLabels.FORCE_MULTI_LINE)
         )
     }
 

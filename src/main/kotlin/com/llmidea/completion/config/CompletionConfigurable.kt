@@ -38,7 +38,6 @@ class CompletionConfigurable : Configurable {
     private lateinit var backendCombo: ComboBox<String>
     private lateinit var apiKeyField: JPasswordField
     private lateinit var autoTriggerCheck: JBCheckBox
-    private lateinit var completionModeCombo: ComboBox<String>
     private lateinit var responseProfileCombo: ComboBox<String>
     private lateinit var projectContextCheck: JBCheckBox
     private lateinit var projectContextHint: JBLabel
@@ -62,6 +61,7 @@ class CompletionConfigurable : Configurable {
     private lateinit var contextCharsField: JBTextField
     private lateinit var maxFileCharsField: JBTextField
     private lateinit var maxNewLinesField: JBTextField
+    private lateinit var completionStrategyCombo: ComboBox<String>
     private lateinit var includeMetadataCheck: JBCheckBox
     private lateinit var cachePromptCheck: JBCheckBox
     private lateinit var streamingCheck: JBCheckBox
@@ -105,7 +105,6 @@ class CompletionConfigurable : Configurable {
             .addLabeledComponent("", testConnectionButton)
             .addComponent(testStatusLabel)
             .addComponent(autoTriggerCheck)
-            .addLabeledComponent("补全风格", completionModeCombo)
             .addLabeledComponent("响应偏好", responseProfileCombo)
             .addComponent(projectContextCheck)
             .addComponent(projectContextHint)
@@ -190,9 +189,6 @@ class CompletionConfigurable : Configurable {
         }
         apiKeyField = JPasswordField(ApiKeyStore.instance.load() ?: "")
         autoTriggerCheck = JBCheckBox("打字时自动补全", settings.autoTrigger)
-        completionModeCombo = ComboBox(arrayOf(SettingsUiLabels.SINGLE_LINE, SettingsUiLabels.MULTI_LINE)).apply {
-            selectedItem = SettingsUiLabels.completionModeLabel(settings.completionMode)
-        }
         responseProfileCombo = ComboBox(ResponseProfile.entries.map { it.displayName }.toTypedArray()).apply {
             selectedItem = ResponseProfile.infer(settings).displayName
         }
@@ -214,6 +210,15 @@ class CompletionConfigurable : Configurable {
         contextCharsField = JBTextField(settings.contextChars.toString(), 8)
         maxFileCharsField = JBTextField(settings.maxFileChars.toString(), 10)
         maxNewLinesField = JBTextField(settings.maxNewLines.toString(), 6)
+        completionStrategyCombo = ComboBox(
+            arrayOf(
+                SettingsUiLabels.SMART_STRATEGY,
+                SettingsUiLabels.FORCE_SINGLE_LINE,
+                SettingsUiLabels.FORCE_MULTI_LINE
+            )
+        ).apply {
+            selectedItem = SettingsUiLabels.completionStrategyLabel(settings.completionStrategy)
+        }
         includeMetadataCheck = JBCheckBox("加入文件名和语言信息", settings.includeMetadata)
         cachePromptCheck = JBCheckBox("启用 Prompt 缓存", settings.cachePrompt)
         streamingCheck = JBCheckBox("启用流式输出", settings.streaming)
@@ -241,6 +246,7 @@ class CompletionConfigurable : Configurable {
     private fun buildDeveloperPanel(): JPanel =
         FormBuilder.createFormBuilder()
             .addComponent(JBLabel("生成参数"))
+            .addLabeledComponent("补全范围策略", completionStrategyCombo)
             .addLabeledComponent("Temperature", temperatureField, true)
             .addLabeledComponent("最大 Token 数", nPredictField, true)
             .addLabeledComponent("防抖（毫秒）", debounceField, true)
@@ -315,8 +321,8 @@ class CompletionConfigurable : Configurable {
     private fun selectedBackend(): String =
         SettingsUiLabels.backendValue(backendCombo.selectedItem as? String)
 
-    private fun selectedCompletionMode(): String =
-        SettingsUiLabels.completionModeValue(completionModeCombo.selectedItem as? String)
+    private fun selectedCompletionStrategy(): String =
+        SettingsUiLabels.completionStrategyValue(completionStrategyCombo.selectedItem as? String)
 
     private fun currentProjectContextEnabled(): Boolean =
         settings.ragEnabled || settings.graphEnabled
@@ -358,7 +364,7 @@ class CompletionConfigurable : Configurable {
             contextChars = contextCharsField.text,
             maxFileChars = maxFileCharsField.text,
             disabledLanguages = disabledLanguagesField.text,
-            completionMode = selectedCompletionMode(),
+            completionStrategy = selectedCompletionStrategy(),
             maxNewLines = maxNewLinesField.text,
             crossFileContext = projectContext.crossFileContext,
             crossFileMaxChars = crossFileMaxCharsField.text,
@@ -484,7 +490,7 @@ class CompletionConfigurable : Configurable {
             contextCharsField.text.toIntOrNull() != settings.contextChars ||
             maxFileCharsField.text.toIntOrNull() != settings.maxFileChars ||
             disabledLanguagesField.text.trim() != settings.disabledLanguages ||
-            selectedCompletionMode() != settings.completionMode ||
+            selectedCompletionStrategy() != settings.completionStrategy ||
             maxNewLinesField.text.toIntOrNull() != settings.maxNewLines ||
             includeMetadataCheck.isSelected != settings.includeMetadata ||
             cachePromptCheck.isSelected != settings.cachePrompt ||
@@ -518,7 +524,7 @@ class CompletionConfigurable : Configurable {
         settings.contextChars = validated.contextChars
         settings.maxFileChars = validated.maxFileChars
         settings.disabledLanguages = validated.disabledLanguages
-        settings.completionMode = validated.completionMode
+        settings.completionStrategy = validated.completionStrategy
         settings.maxNewLines = validated.maxNewLines
         settings.startScriptPath = validated.startScriptPath
         settings.stopScriptPath = validated.stopScriptPath
@@ -575,7 +581,8 @@ class CompletionConfigurable : Configurable {
         contextCharsField.text = settings.contextChars.toString()
         maxFileCharsField.text = settings.maxFileChars.toString()
         disabledLanguagesField.text = settings.disabledLanguages
-        completionModeCombo.selectedItem = SettingsUiLabels.completionModeLabel(settings.completionMode)
+        completionStrategyCombo.selectedItem =
+            SettingsUiLabels.completionStrategyLabel(settings.completionStrategy)
         maxNewLinesField.text = settings.maxNewLines.toString()
         includeMetadataCheck.isSelected = settings.includeMetadata
         cachePromptCheck.isSelected = settings.cachePrompt

@@ -26,7 +26,7 @@ object CompletionSettingsValidator {
         contextChars: String,
         maxFileChars: String,
         disabledLanguages: String,
-        completionMode: String,
+        completionStrategy: String,
         maxNewLines: String,
         crossFileContext: String,
         crossFileMaxChars: String,
@@ -118,11 +118,15 @@ object CompletionSettingsValidator {
             throw ConfigurationException("禁用语言列表只能含字母、数字、逗号和空格")
         }
 
-        // 第四阶段:补全模式必须是合法枚举值。
-        val mode = completionMode.trim()
-        if (mode != CompletionSettings.SINGLE_LINE_MODE && mode != CompletionSettings.MULTI_LINE_MODE) {
+        // 补全范围策略必须是 SMART 或开发者强制覆盖值。
+        val strategy = completionStrategy.trim()
+        if (strategy != CompletionSettings.SMART_MODE &&
+            strategy != CompletionSettings.SINGLE_LINE_MODE &&
+            strategy != CompletionSettings.MULTI_LINE_MODE
+        ) {
             throw ConfigurationException(
-                "Completion mode 必须是 ${CompletionSettings.SINGLE_LINE_MODE} 或 ${CompletionSettings.MULTI_LINE_MODE}"
+                "Completion strategy 必须是 ${CompletionSettings.SMART_MODE}、" +
+                    "${CompletionSettings.SINGLE_LINE_MODE} 或 ${CompletionSettings.MULTI_LINE_MODE}"
             )
         }
 
@@ -233,7 +237,7 @@ object CompletionSettingsValidator {
             contextChars = ctx,
             maxFileChars = mfc,
             disabledLanguages = langs,
-            completionMode = mode,
+            completionStrategy = strategy,
             maxNewLines = mnl,
             crossFileContext = cfm,
             crossFileMaxChars = cfmc,
@@ -268,7 +272,7 @@ data class ValidatedSettings(
     val contextChars: Int,
     val maxFileChars: Int,
     val disabledLanguages: String,
-    val completionMode: String,
+    val completionStrategy: String,
     val maxNewLines: Int,
     val crossFileContext: String,
     val crossFileMaxChars: Int,

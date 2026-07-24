@@ -26,4 +26,18 @@ class CompletionSettingsTest {
 
         assertEquals(CompletionSettings.DEFAULT_API_BASE_URL, settings.apiBaseUrl)
     }
+
+    @Test
+    fun `new settings default to smart completion strategy`() {
+        assertEquals(CompletionSettings.SMART_MODE, CompletionSettings().completionStrategy)
+    }
+
+    @Test
+    fun `normalize repairs invalid completion strategy`() {
+        val settings = CompletionSettings().apply { completionStrategy = "UNKNOWN" }
+
+        settings.normalize()
+
+        assertEquals(CompletionSettings.SMART_MODE, settings.completionStrategy)
+    }
 }

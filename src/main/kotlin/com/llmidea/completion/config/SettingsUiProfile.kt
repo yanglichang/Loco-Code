@@ -41,8 +41,9 @@ internal enum class ResponseProfile(
 internal object SettingsUiLabels {
     const val LOCAL_BACKEND = "本地模型"
     const val DEEPSEEK_BACKEND = "DeepSeek API"
-    const val SINGLE_LINE = "单行补全"
-    const val MULTI_LINE = "多行补全"
+    const val SMART_STRATEGY = "智能（推荐）"
+    const val FORCE_SINGLE_LINE = "强制单行"
+    const val FORCE_MULTI_LINE = "强制多行"
 
     fun backendLabel(backend: String): String =
         if (backend == CompletionSettings.DEEPSEEK_API_BACKEND) DEEPSEEK_BACKEND else LOCAL_BACKEND
@@ -54,14 +55,16 @@ internal object SettingsUiLabels {
             CompletionSettings.LLAMA_CPP_BACKEND
         }
 
-    fun completionModeLabel(mode: String): String =
-        if (mode == CompletionSettings.SINGLE_LINE_MODE) SINGLE_LINE else MULTI_LINE
+    fun completionStrategyLabel(strategy: String): String = when (strategy) {
+        CompletionSettings.SINGLE_LINE_MODE -> FORCE_SINGLE_LINE
+        CompletionSettings.MULTI_LINE_MODE -> FORCE_MULTI_LINE
+        else -> SMART_STRATEGY
+    }
 
-    fun completionModeValue(label: String?): String =
-        if (label == SINGLE_LINE) {
-            CompletionSettings.SINGLE_LINE_MODE
-        } else {
-            CompletionSettings.MULTI_LINE_MODE
+    fun completionStrategyValue(label: String?): String = when (label) {
+        FORCE_SINGLE_LINE -> CompletionSettings.SINGLE_LINE_MODE
+        FORCE_MULTI_LINE -> CompletionSettings.MULTI_LINE_MODE
+        else -> CompletionSettings.SMART_MODE
     }
 }
 

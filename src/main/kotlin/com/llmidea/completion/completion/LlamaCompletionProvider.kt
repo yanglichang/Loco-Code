@@ -9,6 +9,7 @@ import com.intellij.codeInsight.inline.completion.elements.InlineCompletionGrayT
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.editor.Document
 import com.intellij.ide.PowerSaveMode
 import com.intellij.openapi.project.Project
 import com.llmidea.completion.config.CompletionSettings
@@ -114,6 +115,28 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         val prefix = cs.subSequence(0, offset)
         val suffix = cs.subSequence(offset, cs.length)
 
+        val classifyStartedAt = System.nanoTime()
+        val scopeDecision = CompletionScopeClassifier.classify(
+            settings.completionStrategy,
+            buildScopeInput(
+                document = document,
+                content = cs,
+                offset = offset,
+                languageId = psiSnapshot.languageId,
+                manualTrigger = request.event is InlineCompletionEvent.DirectCall
+            )
+        )
+        val executionPolicy = CompletionExecutionPolicy.create(
+            scopeDecision,
+            configuredNPredict = settings.nPredict,
+            configuredMaxLines = settings.maxNewLines
+        )
+        log.info(
+            "completion.trace req=$requestId phase=scope strategy=${scopeDecision.strategy} " +
+                "resolved=${scopeDecision.mode} reason=${scopeDecision.reason} " +
+                "confidence=${scopeDecision.confidence} classifyMs=${elapsedMillis(classifyStartedAt)}"
+        )
+
         // 第四阶段:文件元信息(文件名/语言),帮助模型区分语言、辅助空文件补全。
         val metadata = if (settings.includeMetadata) {
             FimPromptBuilder.buildMetadata(psiSnapshot.fileName, psiSnapshot.languageId)
@@ -136,7 +159,11 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         val ragLookupMs = elapsedMillis(ragLookupStartedAt)
 
         val allocation = FimPromptBuilder.effectiveCapsWithOptionalContexts(
-            settings, cachedRagContext.isNotBlank(), useGraph, useCrossFile
+            settings,
+            cachedRagContext.isNotBlank(),
+            useGraph,
+            useCrossFile,
+            nPredict = executionPolicy.nPredict
         )
         val effRag = allocation.rag
         val effGraph = allocation.graph
@@ -197,19 +224,11 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         // 自动触发(DocumentChange)仍跳过空文件,避免频繁请求。
         val allowMetadataOnly = request.event is InlineCompletionEvent.DirectCall
 
-        // 按 completionMode 选择 stop tokens:
-        //  - SINGLE_LINE:遇 \n 即停,只补当前行;
-        //  - MULTI_LINE:不设置文本 stop,依赖 FIM 自然结束与 maxNewLines 兜底。
-        val stopTokens = when (settings.completionMode) {
-            CompletionSettings.SINGLE_LINE_MODE -> listOf("\n")
-            CompletionSettings.MULTI_LINE_MODE -> emptyList()
-            else -> emptyList()
-        }
         val params = CompletionCallParams(
             serverUrl = settings.serverUrl,
-            nPredict = settings.nPredict,
+            nPredict = executionPolicy.nPredict,
             temperature = settings.temperature,
-            stopTokens = stopTokens,
+            stopTokens = executionPolicy.stopTokens,
             cachePrompt = settings.cachePrompt
         )
 
@@ -248,7 +267,7 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
 
         if (settings.streaming) {
             // 流式补全。DeepSeek API 后端由 service 内部回退非流式。
-            return streamCompletion(service, fimData, settings, request, requestStartedAt)
+            return streamCompletion(service, fimData, executionPolicy, request, requestStartedAt)
         }
         val outcome = try {
             service.requestCompletion(fimData)
@@ -277,7 +296,7 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
                 val content = CompletionSanitizer.sanitize(
                     outcome.text,
                     suffix = boundedSuffix,
-                    maxLines = settings.maxNewLines
+                    maxLines = executionPolicy.maxLines
                 )
                 val sanitizeMs = elapsedMillis(sanitizeStartedAt)
                 // 无条件记录:原始长度 vs 清洗后长度,便于排查重复截断是否生效
@@ -285,7 +304,8 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
                 log.info(
                     "completion.trace req=$requestId phase=done outcome=content " +
                         "sanitizeMs=$sanitizeMs totalMs=${elapsedMillis(requestStartedAt)} " +
-                        "rawChars=$rawLen outputChars=${content.length}"
+                        "resolvedMode=${scopeDecision.mode} rawChars=$rawLen " +
+                        "outputChars=${content.length} outputLines=${lineCount(content)}"
                 )
                 if (content.isEmpty()) emptySuggestion()
                 else InlineCompletionSuggestion.withFlow {
@@ -349,7 +369,7 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
     private suspend fun streamCompletion(
         service: LlamaConnectionService,
         fimData: FimRequestData,
-        settings: CompletionSettings,
+        executionPolicy: CompletionExecutionPolicy,
         request: InlineCompletionRequest,
         requestStartedAt: Long
     ): InlineCompletionSuggestion {
@@ -372,7 +392,7 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
                 val delta = CompletionSanitizer.incrementalDelta(
                     accumulated = accumulated.toString(),
                     alreadyEmitted = emitted.toString(),
-                    maxLines = settings.maxNewLines,
+                    maxLines = executionPolicy.maxLines,
                     suffix = boundedSuffix
                 )
                 if (delta == null) {
@@ -446,7 +466,7 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
                                         val content = CompletionSanitizer.sanitize(
                                             accumulated.toString(),
                                             suffix = boundedSuffix,
-                                            maxLines = settings.maxNewLines
+                                            maxLines = executionPolicy.maxLines
                                         )
                                         val sanitizeMs = elapsedMillis(sanitizeStartedAt)
                                         log.info(
@@ -465,7 +485,8 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
                                                 "outcome=${if (content.isEmpty()) "empty" else "content"} " +
                                                 "sanitizeMs=$sanitizeMs totalMs=${elapsedMillis(requestStartedAt)} " +
                                                 "rawChunks=$rawChunks uiEmits=$uiEmits rawChars=$rawLength " +
-                                                "outputChars=${content.length}"
+                                                "resolvedMode=${executionPolicy.decision.mode} " +
+                                                "outputChars=${content.length} outputLines=${lineCount(content)}"
                                         )
                                     } else {
                                         log.info(
@@ -512,6 +533,49 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
     private fun elapsedMillis(startedAtNanos: Long): Long =
         (System.nanoTime() - startedAtNanos) / 1_000_000
 
+    private fun buildScopeInput(
+        document: Document,
+        content: CharSequence,
+        offset: Int,
+        languageId: String,
+        manualTrigger: Boolean
+    ): CompletionScopeInput {
+        val currentLine = document.getLineNumber(offset)
+        val lineStart = document.getLineStartOffset(currentLine)
+        val lineEnd = document.getLineEndOffset(currentLine)
+        val beforeStart = maxOf(lineStart, offset - MAX_SCOPE_LINE_CHARS)
+        val afterEnd = minOf(lineEnd, offset + MAX_SCOPE_LINE_CHARS)
+        val before = content.subSequence(beforeStart, offset).toString()
+        val after = content.subSequence(offset, afterEnd).toString()
+
+        var previousNonBlank = ""
+        var previousLine = currentLine - 1
+        var inspectedLines = 0
+        while (previousLine >= 0 && inspectedLines < MAX_PREVIOUS_LINES_TO_INSPECT) {
+            val previousStart = document.getLineStartOffset(previousLine)
+            val previousEnd = document.getLineEndOffset(previousLine)
+            val candidateStart = maxOf(previousStart, previousEnd - MAX_SCOPE_LINE_CHARS)
+            val candidate = content.subSequence(candidateStart, previousEnd).toString()
+            if (candidate.isNotBlank()) {
+                previousNonBlank = candidate
+                break
+            }
+            previousLine--
+            inspectedLines++
+        }
+
+        return CompletionScopeInput(
+            languageId = languageId,
+            currentLineBeforeCursor = before,
+            currentLineAfterCursor = after,
+            previousNonBlankLine = previousNonBlank,
+            manualTrigger = manualTrigger
+        )
+    }
+
+    private fun lineCount(content: String): Int =
+        if (content.isEmpty()) 0 else content.count { it == '\n' } + 1
+
     private fun logSkipped(requestId: String, startedAtNanos: Long, reason: String) {
         log.info(
             "completion.trace req=$requestId phase=done outcome=skipped reason=$reason " +
@@ -526,4 +590,9 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         val modificationStamp: Long,
         val project: Project
     )
+
+    companion object {
+        private const val MAX_SCOPE_LINE_CHARS = 500
+        private const val MAX_PREVIOUS_LINES_TO_INSPECT = 20
+    }
 }
