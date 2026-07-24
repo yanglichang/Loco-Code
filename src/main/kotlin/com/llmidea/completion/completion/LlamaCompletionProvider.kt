@@ -17,8 +17,15 @@ import com.llmidea.completion.conn.FimRequestData
 import com.llmidea.completion.conn.LlamaConnectionService
 import com.llmidea.completion.completion.StreamingEvent
 import com.llmidea.completion.graph.CodeGraphService
+import com.llmidea.completion.graph.GraphContextResult
 import com.llmidea.completion.rag.RagProjectIndexService
 import com.llmidea.completion.rag.RagRetriever
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.UUID
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -54,28 +61,45 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         val settings = CompletionSettings.instance
         if (!settings.enabled) return emptySuggestion()
 
-        if (request.event is InlineCompletionEvent.DirectCall) {
-            log.info("manual inline completion requested (backend=${settings.backend}, streaming=${settings.streaming})")
-        }
+        val requestId = UUID.randomUUID().toString().substring(0, 8)
+        val requestStartedAt = System.nanoTime()
+        val trigger = if (request.event is InlineCompletionEvent.DirectCall) "MANUAL" else "AUTO"
+        log.info(
+            "completion.trace req=$requestId phase=start trigger=$trigger " +
+                "backend=${settings.backend} streaming=${settings.streaming}"
+        )
 
         val document = request.document
         // 超大文件跳过,避免大文件拖慢。
-        if (document.textLength > settings.maxFileChars) return emptySuggestion()
+        if (document.textLength > settings.maxFileChars) {
+            logSkipped(requestId, requestStartedAt, "file_too_large")
+            return emptySuggestion()
+        }
 
         val psiFile = request.file
         // 261 平台在 DefaultDispatcher 上执行防抖回调,不会隐式持有 PSI 读锁。
+        val snapshotStartedAt = System.nanoTime()
         val psiSnapshot = ReadAction.compute<PsiFileSnapshot?, RuntimeException> {
             if (!psiFile.isValid) return@compute null
             PsiFileSnapshot(
                 languageId = psiFile.language.id,
                 fileName = psiFile.name,
                 filePath = psiFile.virtualFile?.path.orEmpty(),
+                modificationStamp = psiFile.viewProvider.document?.modificationStamp
+                    ?: psiFile.virtualFile?.modificationStamp
+                    ?: -1L,
                 project = psiFile.project
             )
-        } ?: return emptySuggestion()
+        }
+        if (psiSnapshot == null) {
+            logSkipped(requestId, requestStartedAt, "invalid_psi")
+            return emptySuggestion()
+        }
+        val snapshotMs = elapsedMillis(snapshotStartedAt)
 
         // 禁用语言跳过。
         if (LanguageGate.isDisabled(psiSnapshot.languageId, settings.disabledLanguages)) {
+            logSkipped(requestId, requestStartedAt, "language_disabled")
             return emptySuggestion()
         }
 
@@ -105,9 +129,11 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         val ragIndexService = if (useRag) {
             RagProjectIndexService.getInstance(project).also { it.start() }
         } else null
+        val ragLookupStartedAt = System.nanoTime()
         val cachedRagContext = if (useRag && psiSnapshot.filePath.isNotEmpty()) {
             RagRetriever.retrieveCached(project, psiSnapshot.filePath)
         } else ""
+        val ragLookupMs = elapsedMillis(ragLookupStartedAt)
 
         val allocation = FimPromptBuilder.effectiveCapsWithOptionalContexts(
             settings, cachedRagContext.isNotBlank(), useGraph, useCrossFile
@@ -119,9 +145,11 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         val effSuffix = allocation.suffix
 
         // 收集器内部只在读取 PSI 时短暂持有读锁。
+        val crossFileStartedAt = System.nanoTime()
         val crossFileContext = if (useCrossFile && effCrossFile > 0) {
             CrossFileContextGatherer.gather(psiFile, offset, settings.crossFileContext, effCrossFile)
         } else ""
+        val crossFileMs = elapsedMillis(crossFileStartedAt)
 
         // Phase 1:RAG 上下文检索。
         // 策略:异步预取 + 内存缓存
@@ -145,14 +173,25 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         } else ""
 
         // Phase 1:Code Graph 上下文。
-        val graphContext = if (useGraph && effGraph > 0) {
-            CodeGraphService.getInstance(project).relatedSymbols(
-                psiFile,
-                offset,
-                psiSnapshot.languageId,
+        val graphStartedAt = System.nanoTime()
+        val graphResult = if (useGraph && effGraph > 0 && psiSnapshot.filePath.isNotEmpty()) {
+            val graphService = CodeGraphService.getInstance(project)
+            val currentLine = if (offset <= document.textLength) document.getLineNumber(offset) else 0
+            val cached = graphService.relatedSymbolsCached(
+                psiSnapshot.filePath,
+                currentLine,
                 effGraph
             )
-        } else ""
+            graphService.scheduleRefresh(
+                psiFile,
+                psiSnapshot.languageId,
+                psiSnapshot.filePath,
+                psiSnapshot.modificationStamp
+            )
+            cached
+        } else GraphContextResult("", false)
+        val graphContext = graphResult.context
+        val graphLookupMs = elapsedMillis(graphStartedAt)
 
         // 手动触发(DirectCall)时允许空文件:只发 metadata-only prompt。
         // 自动触发(DocumentChange)仍跳过空文件,避免频繁请求。
@@ -187,7 +226,8 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
             params = params,
             allowMetadataOnly = allowMetadataOnly,
             ragContext = ragContext,
-            graphContext = graphContext
+            graphContext = graphContext,
+            requestId = requestId
         )
 
         // Debug:把发给模型的请求信息写到 IDE 日志(Help → Show Log),
@@ -198,16 +238,33 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
             log.debug("FIM request backend=${settings.backend} prefixLen=$prefLen suffixLen=$suffLen effPrefix=$effPrefix effSuffix=$effSuffix")
         }
 
-        val outcome = if (settings.streaming) {
+        val prepMs = elapsedMillis(requestStartedAt)
+        log.info(
+            "completion.trace req=$requestId phase=context snapshotMs=$snapshotMs " +
+                "crossFileMs=$crossFileMs ragLookupMs=$ragLookupMs " +
+                "ragHit=${cachedRagContext.isNotBlank()} graphLookupMs=$graphLookupMs " +
+                "graphHit=${graphResult.cacheHit} prepMs=$prepMs"
+        )
+
+        if (settings.streaming) {
             // 流式补全。DeepSeek API 后端由 service 内部回退非流式。
-            return streamCompletion(service, fimData, settings, request)
-        } else {
+            return streamCompletion(service, fimData, settings, request, requestStartedAt)
+        }
+        val outcome = try {
             service.requestCompletion(fimData)
+        } catch (cancelled: CancellationException) {
+            log.info(
+                "completion.trace req=$requestId phase=cancelled " +
+                    "totalMs=${elapsedMillis(requestStartedAt)}"
+            )
+            throw cancelled
         }
 
         // 文档已被改动:丢弃这次晚到的响应。
         if (document.modificationStamp != stamp) {
-            log.debug("dropping stale inline completion (stamp changed)")
+            log.info(
+                "completion.trace req=$requestId phase=stale totalMs=${elapsedMillis(requestStartedAt)}"
+            )
             return emptySuggestion()
         }
 
@@ -216,13 +273,20 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
                 // 用已截断的 suffix 做重叠去重,避免对整文档做匹配。
                 val boundedSuffix = ContextTruncator.takeSuffixHead(suffix, effSuffix).toString()
                 val rawLen = outcome.text.length
+                val sanitizeStartedAt = System.nanoTime()
                 val content = CompletionSanitizer.sanitize(
                     outcome.text,
                     suffix = boundedSuffix,
                     maxLines = settings.maxNewLines
                 )
+                val sanitizeMs = elapsedMillis(sanitizeStartedAt)
                 // 无条件记录:原始长度 vs 清洗后长度,便于排查重复截断是否生效
                 log.info("completion result: rawLen=$rawLen sanitizedLen=${content.length} truncated=${rawLen > content.length}")
+                log.info(
+                    "completion.trace req=$requestId phase=done outcome=content " +
+                        "sanitizeMs=$sanitizeMs totalMs=${elapsedMillis(requestStartedAt)} " +
+                        "rawChars=$rawLen outputChars=${content.length}"
+                )
                 if (content.isEmpty()) emptySuggestion()
                 else InlineCompletionSuggestion.withFlow {
                     emit(InlineCompletionGrayTextElement(content))
@@ -230,6 +294,10 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
             }
             CompletionOutcome.Empty -> {
                 // 模型可达但无建议:静默,不打扰用户。
+                log.info(
+                    "completion.trace req=$requestId phase=done outcome=empty " +
+                        "totalMs=${elapsedMillis(requestStartedAt)}"
+                )
                 emptySuggestion()
             }
             is CompletionOutcome.Unavailable -> {
@@ -238,6 +306,10 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
                 if (request.event is InlineCompletionEvent.DirectCall) {
                     FailureNotifier.notifyManualFailure(outcome.reason)
                 }
+                log.info(
+                    "completion.trace req=$requestId phase=done outcome=unavailable " +
+                        "category=${outcome.category} totalMs=${elapsedMillis(requestStartedAt)}"
+                )
                 emptySuggestion()
             }
         }
@@ -273,11 +345,13 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
      * - 错误事件:自动触发只更新状态,手动触发额外提示一次。
      * - 取消由平台/协程机制处理,withFlow 的 Flow 收集被取消即停止推送。
      */
+    @OptIn(FlowPreview::class)
     private suspend fun streamCompletion(
         service: LlamaConnectionService,
         fimData: FimRequestData,
         settings: CompletionSettings,
-        request: InlineCompletionRequest
+        request: InlineCompletionRequest,
+        requestStartedAt: Long
     ): InlineCompletionSuggestion {
         val isDirectCall = request.event is InlineCompletionEvent.DirectCall
         val document = request.document
@@ -286,70 +360,170 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
         return InlineCompletionSuggestion.withFlow {
             val accumulated = StringBuilder()
             val emitted = StringBuilder()
+            val flushPolicy = StreamingFlushPolicy()
             var completed = false
             var incrementalStopped = false
-            service.requestStreamingCompletion(fimData).collect { event ->
-                when (event) {
-                    is StreamingEvent.Token -> {
-                        accumulated.append(event.content)
-                        if (!incrementalStopped && document.modificationStamp == stamp) {
-                            val delta = CompletionSanitizer.incrementalDelta(
-                                accumulated = accumulated.toString(),
-                                alreadyEmitted = emitted.toString(),
-                                maxLines = settings.maxNewLines,
-                                suffix = boundedSuffix
-                            )
-                            if (delta == null) {
-                                incrementalStopped = true
-                            } else if (delta.isNotEmpty()) {
-                                emitted.append(delta)
-                                emit(InlineCompletionGrayTextElement(delta))
-                            }
-                        }
+            var rawChunks = 0
+            var uiEmits = 0
+
+            suspend fun flushIncremental() {
+                if (incrementalStopped || !flushPolicy.hasPending) return
+                val now = System.nanoTime()
+                val delta = CompletionSanitizer.incrementalDelta(
+                    accumulated = accumulated.toString(),
+                    alreadyEmitted = emitted.toString(),
+                    maxLines = settings.maxNewLines,
+                    suffix = boundedSuffix
+                )
+                if (delta == null) {
+                    incrementalStopped = true
+                    flushPolicy.markProcessed(now, emittedToUi = false)
+                } else {
+                    val hasDelta = delta.isNotEmpty()
+                    if (hasDelta) {
+                        emitted.append(delta)
+                        uiEmits++
+                        emit(InlineCompletionGrayTextElement(delta))
                     }
-                    StreamingEvent.Done -> {
-                        if (!completed && document.modificationStamp == stamp) {
-                            completed = true
-                            val rawLength = accumulated.length
-                            val content = CompletionSanitizer.sanitize(
-                                accumulated.toString(),
-                                suffix = boundedSuffix,
-                                maxLines = settings.maxNewLines
-                            )
-                            log.info(
-                                "streaming completion result: rawLen=$rawLength " +
-                                    "sanitizedLen=${content.length} truncated=${rawLength > content.length}"
-                            )
-                            if (!incrementalStopped && content.startsWith(emitted)) {
-                                val finalDelta = content.substring(emitted.length)
-                                if (finalDelta.isNotEmpty()) emit(InlineCompletionGrayTextElement(finalDelta))
-                            }
-                        } else if (!completed) {
-                            log.debug("dropping stale streaming inline completion (stamp changed)")
-                        }
-                    }
-                    is StreamingEvent.HttpError,
-                    is StreamingEvent.ProtocolError,
-                    is StreamingEvent.ConnectError -> {
-                        val reason = when (event) {
-                            is StreamingEvent.HttpError -> "服务器返回 HTTP ${event.code}"
-                            is StreamingEvent.ProtocolError -> "响应解析失败"
-                            is StreamingEvent.ConnectError -> event.message
-                            else -> "未知错误"
-                        }
-                        if (isDirectCall) {
-                            FailureNotifier.notifyManualFailure(reason)
-                        }
-                    }
+                    flushPolicy.markProcessed(now, emittedToUi = hasDelta)
                 }
             }
+
+            try {
+                coroutineScope {
+                    val channel = service.requestStreamingCompletion(fimData).produceIn(this)
+                    try {
+                        while (!completed) {
+                            val result = if (flushPolicy.hasPending) {
+                                val now = System.nanoTime()
+                                if (flushPolicy.shouldFlushOnTimer(now)) {
+                                    flushIncremental()
+                                    continue
+                                }
+                                withTimeoutOrNull(flushPolicy.millisUntilTimerFlush(now)) {
+                                    channel.receiveCatching()
+                                }
+                            } else {
+                                channel.receiveCatching()
+                            }
+
+                            if (result == null) {
+                                if (flushPolicy.shouldFlushOnTimer(System.nanoTime())) {
+                                    flushIncremental()
+                                }
+                                continue
+                            }
+
+                            if (result.isClosed) {
+                                if (document.modificationStamp == stamp) {
+                                    flushIncremental()
+                                }
+                                break
+                            }
+
+                            when (val event = result.getOrThrow()) {
+                                is StreamingEvent.Token -> {
+                                    if (document.modificationStamp != stamp) {
+                                        log.info(
+                                            "completion.trace req=${fimData.requestId} phase=stale " +
+                                                "totalMs=${elapsedMillis(requestStartedAt)}"
+                                        )
+                                        break
+                                    }
+                                    accumulated.append(event.content)
+                                    rawChunks++
+                                    if (!incrementalStopped &&
+                                        flushPolicy.onChunk(event.content.length, System.nanoTime())
+                                    ) {
+                                        flushIncremental()
+                                    }
+                                }
+                                StreamingEvent.Done -> {
+                                    completed = true
+                                    if (document.modificationStamp == stamp) {
+                                        val rawLength = accumulated.length
+                                        val sanitizeStartedAt = System.nanoTime()
+                                        val content = CompletionSanitizer.sanitize(
+                                            accumulated.toString(),
+                                            suffix = boundedSuffix,
+                                            maxLines = settings.maxNewLines
+                                        )
+                                        val sanitizeMs = elapsedMillis(sanitizeStartedAt)
+                                        log.info(
+                                            "streaming completion result: rawLen=$rawLength " +
+                                                "sanitizedLen=${content.length} truncated=${rawLength > content.length}"
+                                        )
+                                        if (!incrementalStopped && content.startsWith(emitted)) {
+                                            val finalDelta = content.substring(emitted.length)
+                                            if (finalDelta.isNotEmpty()) {
+                                                uiEmits++
+                                                emit(InlineCompletionGrayTextElement(finalDelta))
+                                            }
+                                        }
+                                        log.info(
+                                            "completion.trace req=${fimData.requestId} phase=done " +
+                                                "outcome=${if (content.isEmpty()) "empty" else "content"} " +
+                                                "sanitizeMs=$sanitizeMs totalMs=${elapsedMillis(requestStartedAt)} " +
+                                                "rawChunks=$rawChunks uiEmits=$uiEmits rawChars=$rawLength " +
+                                                "outputChars=${content.length}"
+                                        )
+                                    } else {
+                                        log.info(
+                                            "completion.trace req=${fimData.requestId} phase=stale " +
+                                                "totalMs=${elapsedMillis(requestStartedAt)}"
+                                        )
+                                    }
+                                }
+                                is StreamingEvent.HttpError,
+                                is StreamingEvent.ProtocolError,
+                                is StreamingEvent.ConnectError -> {
+                                    completed = true
+                                    val reason = when (event) {
+                                        is StreamingEvent.HttpError -> "服务器返回 HTTP ${event.code}"
+                                        is StreamingEvent.ProtocolError -> "响应解析失败"
+                                        is StreamingEvent.ConnectError -> event.message
+                                        else -> "未知错误"
+                                    }
+                                    if (isDirectCall) {
+                                        FailureNotifier.notifyManualFailure(reason)
+                                    }
+                                    log.info(
+                                        "completion.trace req=${fimData.requestId} phase=done outcome=error " +
+                                            "totalMs=${elapsedMillis(requestStartedAt)} rawChunks=$rawChunks " +
+                                            "uiEmits=$uiEmits"
+                                    )
+                                }
+                            }
+                        }
+                    } finally {
+                        channel.cancel()
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                log.info(
+                    "completion.trace req=${fimData.requestId} phase=cancelled " +
+                        "totalMs=${elapsedMillis(requestStartedAt)} rawChunks=$rawChunks uiEmits=$uiEmits"
+                )
+                throw cancelled
+            }
         }
+    }
+
+    private fun elapsedMillis(startedAtNanos: Long): Long =
+        (System.nanoTime() - startedAtNanos) / 1_000_000
+
+    private fun logSkipped(requestId: String, startedAtNanos: Long, reason: String) {
+        log.info(
+            "completion.trace req=$requestId phase=done outcome=skipped reason=$reason " +
+                "totalMs=${elapsedMillis(startedAtNanos)}"
+        )
     }
 
     private data class PsiFileSnapshot(
         val languageId: String,
         val fileName: String,
         val filePath: String,
+        val modificationStamp: Long,
         val project: Project
     )
 }

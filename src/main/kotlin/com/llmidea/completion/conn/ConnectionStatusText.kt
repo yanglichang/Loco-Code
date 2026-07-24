@@ -6,13 +6,13 @@ package com.llmidea.completion.conn
 object ConnectionStatusText {
 
     fun describe(st: ConnectionStatus): Pair<String, String> = when (st.state) {
-        ConnectionState.UNKNOWN -> "LLM …" to "LLM 补全:尚未检测服务器,点击打开设置"
-        ConnectionState.CONNECTING -> "LLM ⟳" to "LLM 补全:正在连接服务器"
-        ConnectionState.READY -> "LLM ✓" to "LLM 补全:服务器就绪"
-        ConnectionState.OFFLINE -> "LLM ✗" to "LLM 补全:无法连接服务器 — ${st.lastReason}${retrySuffix(st)}(点击重试)"
-        ConnectionState.ERROR -> "LLM ⚠" to "LLM 补全:${st.lastReason}${retrySuffix(st)}(点击重试)"
+        ConnectionState.UNKNOWN -> "LLM …" to "代码补全:尚未检查服务,点击打开设置"
+        ConnectionState.CONNECTING -> "LLM ⟳" to "代码补全:正在准备"
+        ConnectionState.READY -> "LLM ✓" to "代码补全:可用"
+        ConnectionState.OFFLINE -> "LLM ✗" to "代码补全:暂时不可用 — ${st.lastReason}${retrySuffix(st)}"
+        ConnectionState.ERROR -> "LLM ⚠" to "代码补全:需要处理 — ${st.lastReason}${retrySuffix(st)}"
     }
 
     private fun retrySuffix(st: ConnectionStatus): String =
-        if (st.circuitOpen && st.circuitRetryAtMillis > 0) " — 熔断中,自动重试" else " — "
+        if (st.circuitOpen && st.circuitRetryAtMillis > 0) " — 将自动重试" else ""
 }

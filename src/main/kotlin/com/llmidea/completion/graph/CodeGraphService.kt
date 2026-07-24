@@ -5,165 +5,241 @@ import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.project.Project
 import com.intellij.psi.PsiFile
+import com.intellij.util.concurrency.AppExecutorUtil
 import com.llmidea.completion.ast.TreeSitterParser
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import org.jetbrains.concurrency.CancellablePromise
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
- * 代码知识图谱应用级服务(Phase 1)。
+ * 项目级 Code Graph 缓存。
  *
- * 维护项目级 [CodeGraph],在补全时查询当前符号的相关上下文。
- *
- * 初始版本:文件打开/补全时按需解析单个文件构建局部图,缓存到内存。
- * 后续可扩展为:监听 VFS 变化增量更新、全量重建项目图。
- *
- * 在 `plugin.xml` 中注册为 `<applicationService>`。
- * 实现 [Disposable] 以在插件卸载时清理。
+ * 补全热路径只调用 [relatedSymbolsCached] 读取已有缓存；文件快照、Tree-sitter
+ * 解析和全局图合并全部由 [scheduleRefresh] 在后台完成。缓存首次尚未准备好时，
+ * 当前补全直接降级为不携带 Graph 上下文，绝不等待整文件解析。
  */
 class CodeGraphService : Disposable {
 
     private val log = logger<CodeGraphService>()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val refreshLock = Any()
+    private val graphLock = Any()
 
-    /** 文件路径 → 该文件的 Code Graph(局部缓存)。 */
+    /** 文件路径 → 该文件的局部图和对应文档版本。 */
     private val fileGraphs = ConcurrentHashMap<String, CodeGraph>()
     private val fileGraphStamps = ConcurrentHashMap<String, Long>()
-    private val fileGraphUpdatedAt = ConcurrentHashMap<String, Long>()
 
-    /** 合并后的全局图(延迟计算,文件变化时失效)。 */
+    /** 文件路径 → 已调度但尚未完成的目标版本。 */
+    private val scheduledStamps = ConcurrentHashMap<String, Long>()
+    private val refreshJobs = ConcurrentHashMap<String, Job>()
+
+    /** 在后台随局部图一起重建，补全线程不负责 merge。 */
     @Volatile
     private var cachedGlobalGraph: CodeGraph? = null
 
-    val graph: CodeGraph
-        get() {
-            cachedGlobalGraph?.let { return it }
-            val merged = GraphBuilder.merge(fileGraphs.values.toList())
-            cachedGlobalGraph = merged
-            return merged
-        }
-
     /**
-     * 为指定文件构建(或刷新)局部 Code Graph。
-     * 可从后台线程调用;内部只在复制 PSI 文件快照时持有读锁。
-     *
-     * @param psiFile    要解析的文件
-     * @param languageId 语言 ID
-     * @return 该文件的 Code Graph(可能为空图)
+     * 只查询缓存，不读取 PSI、不运行 Tree-sitter。
      */
-    fun indexFile(psiFile: PsiFile, languageId: String): CodeGraph {
-        val identity = ReadAction.compute<SourceIdentity?, RuntimeException> {
-            if (!psiFile.isValid) return@compute null
-            SourceIdentity(
-                filePath = psiFile.virtualFile?.path ?: psiFile.name,
-                modificationStamp = psiFile.viewProvider.document?.modificationStamp
-                    ?: psiFile.virtualFile?.modificationStamp
-                    ?: -1L
-            )
-        } ?: return CodeGraph()
-
-        val cached = fileGraphs[identity.filePath]
-        if (cached != null) {
-            val unchanged = fileGraphStamps[identity.filePath] == identity.modificationStamp
-            val recentlyParsed = System.currentTimeMillis() -
-                (fileGraphUpdatedAt[identity.filePath] ?: 0L) < GRAPH_REFRESH_INTERVAL_MILLIS
-            // 输入期间允许图上下文短暂滞后,避免每个字符都运行一次原生解析。
-            if (unchanged || recentlyParsed) return cached
-        }
-
-        val source = ReadAction.compute<String?, RuntimeException> {
-            if (psiFile.isValid) psiFile.text else null
-        } ?: return cached ?: CodeGraph()
-
-        // 原生解析可能较慢,必须在读锁外执行。
-        val nodes = TreeSitterParser.parseSource(source, languageId)
-        val fileGraph = GraphBuilder.build(nodes, identity.filePath)
-        fileGraphs[identity.filePath] = fileGraph
-        fileGraphStamps[identity.filePath] = identity.modificationStamp
-        fileGraphUpdatedAt[identity.filePath] = System.currentTimeMillis()
-        cachedGlobalGraph = null // 失效缓存
-        return fileGraph
-    }
-
-    /**
-     * 查询与当前光标位置相关的符号。
-     *
-     * 1. 解析当前文件,更新局部图;
-     * 2. 根据光标行号找到包含的方法/类;
-     * 3. 从该符号出发扩展相关符号(调用链/引用链)。
-     *
-     * @param psiFile    当前文件
-     * @param offset     光标偏移
-     * @param languageId 语言 ID
-     * @param maxChars   格式化结果最大字符数
-     * @return 格式化的符号图上下文文本;不可用或为空时返回空串
-     */
-    fun relatedSymbols(
-        psiFile: PsiFile,
-        offset: Int,
-        languageId: String,
+    fun relatedSymbolsCached(
+        filePath: String,
+        currentLine: Int,
         maxChars: Int
-    ): String {
-        if (maxChars <= 0) return ""
-
-        val fileGraph = indexFile(psiFile, languageId)
-        if (fileGraph.isEmpty()) return ""
-
-        // 根据 offset 估算当前行号
-        val currentLine = ReadAction.compute<Int, RuntimeException> {
-            if (!psiFile.isValid) return@compute 0
-            val doc = psiFile.viewProvider.document
-            if (doc != null && offset >= 0 && offset <= doc.textLength) doc.getLineNumber(offset) else 0
-        }
-
-        // 在当前文件图中找到包含当前行的方法或类
+    ): GraphContextResult {
+        if (filePath.isBlank() || maxChars <= 0) return GraphContextResult("", false)
+        val fileGraph = fileGraphs[filePath] ?: return GraphContextResult("", false)
         val currentSymbol = findContainingSymbol(fileGraph, currentLine)
-        if (currentSymbol == null) return ""
-
-        // 在全局图中扩展
-        val globalGraph = graph
+            ?: return GraphContextResult("", true)
+        val globalGraph = cachedGlobalGraph ?: fileGraph
         val related = globalGraph.expandFrom(currentSymbol, maxDepth = 1, maxResults = 5)
-        if (related.isEmpty()) return ""
-
-        return GraphBuilder.formatSymbols(related, maxChars)
+        if (related.isEmpty()) return GraphContextResult("", true)
+        return GraphContextResult(GraphBuilder.formatSymbols(related, maxChars), true)
     }
 
     /**
-     * 在文件局部图中找到包含指定行号的符号(优先方法,其次类)。
+     * 合并调度当前文件的后台刷新。
+     *
+     * 同一版本已经缓存或已经调度时直接返回；新版本会取消旧任务，并在输入空闲
+     * [GRAPH_REFRESH_DELAY_MILLIS] 后读取稳定快照。
      */
+    fun scheduleRefresh(
+        psiFile: PsiFile,
+        languageId: String,
+        filePath: String,
+        modificationStamp: Long
+    ) {
+        if (filePath.isBlank() || modificationStamp < 0L) return
+        if (fileGraphStamps[filePath] == modificationStamp) return
+
+        synchronized(refreshLock) {
+            if (scheduledStamps[filePath] == modificationStamp) return
+            refreshJobs.remove(filePath)?.cancel()
+            scheduledStamps[filePath] = modificationStamp
+            val job = scope.launch {
+                try {
+                    delay(GRAPH_REFRESH_DELAY_MILLIS)
+                    refreshFile(psiFile, languageId, filePath, modificationStamp)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // 相同文件版本负缓存，避免解析失败时每次补全都重新触发。
+                    cacheGraph(filePath, modificationStamp, CodeGraph())
+                    log.warn(
+                        "graph.refresh outcome=error language=$languageId " +
+                            "reason=${e::class.simpleName ?: "Exception"}"
+                    )
+                } finally {
+                    synchronized(refreshLock) {
+                        if (scheduledStamps[filePath] == modificationStamp) {
+                            scheduledStamps.remove(filePath)
+                            refreshJobs.remove(filePath)
+                        }
+                    }
+                }
+            }
+            refreshJobs[filePath] = job
+        }
+    }
+
+    private suspend fun refreshFile(
+        psiFile: PsiFile,
+        languageId: String,
+        filePath: String,
+        expectedStamp: Long
+    ) {
+        val refreshStartedAt = System.nanoTime()
+        val snapshot = readSourceSnapshot(psiFile, filePath, expectedStamp) ?: return
+        val parseStartedAt = System.nanoTime()
+        val nodes = TreeSitterParser.parseSource(snapshot.source, languageId)
+        val fileGraph = GraphBuilder.build(nodes, filePath)
+        val parseMs = elapsedMillis(parseStartedAt)
+
+        val currentStamp = readCurrentStamp(psiFile)
+        if (currentStamp != expectedStamp) {
+            log.info(
+                "graph.refresh outcome=stale_discarded language=$languageId " +
+                    "parseMs=$parseMs sourceChars=${snapshot.source.length}"
+            )
+            return
+        }
+
+        cacheGraph(filePath, expectedStamp, fileGraph)
+        log.info(
+            "graph.refresh outcome=success language=$languageId parseMs=$parseMs " +
+                "totalMs=${elapsedMillis(refreshStartedAt)} sourceChars=${snapshot.source.length} " +
+                "symbols=${fileGraph.symbols.size}"
+        )
+    }
+
+    private suspend fun readSourceSnapshot(
+        psiFile: PsiFile,
+        filePath: String,
+        expectedStamp: Long
+    ): SourceSnapshot? {
+        val promise = ReadAction.nonBlocking(Callable<SourceSnapshot?> {
+            if (!psiFile.isValid) return@Callable null
+            val document = psiFile.viewProvider.document
+            val currentStamp = document?.modificationStamp
+                ?: psiFile.virtualFile?.modificationStamp
+                ?: -1L
+            if (currentStamp != expectedStamp) return@Callable null
+            SourceSnapshot(filePath, currentStamp, psiFile.text)
+        })
+            .expireWith(this)
+            .coalesceBy(this, filePath)
+            .submit(AppExecutorUtil.getAppExecutorService())
+        return awaitPromise(promise)
+    }
+
+    private suspend fun readCurrentStamp(psiFile: PsiFile): Long? {
+        val promise = ReadAction.nonBlocking(Callable<Long?> {
+            if (!psiFile.isValid) return@Callable null
+            psiFile.viewProvider.document?.modificationStamp
+                ?: psiFile.virtualFile?.modificationStamp
+        })
+            .expireWith(this)
+            .submit(AppExecutorUtil.getAppExecutorService())
+        return awaitPromise(promise)
+    }
+
+    private suspend fun <T> awaitPromise(promise: CancellablePromise<T>): T =
+        suspendCancellableCoroutine { continuation ->
+            promise.onSuccess { value ->
+                if (continuation.isActive) continuation.resume(value)
+            }
+            promise.onError { error ->
+                if (continuation.isActive) continuation.resumeWithException(error)
+            }
+            continuation.invokeOnCancellation { promise.cancel() }
+        }
+
     private fun findContainingSymbol(fileGraph: CodeGraph, line: Int): String? {
-        // 优先匹配方法(范围最窄)
         val method = fileGraph.symbols.values
             .filter { it.kind == "method" && line >= it.range.startLine && line <= it.range.endLine }
             .maxByOrNull { it.range.startLine }
         if (method != null) return method.name
 
-        // 其次匹配类
         val cls = fileGraph.symbols.values
             .filter { it.kind == "class" && line >= it.range.startLine && line <= it.range.endLine }
             .maxByOrNull { it.range.startLine }
         return cls?.name
     }
 
-    /**
-     * 清除所有缓存(配置变更或手动重建时调用)。
-     */
+    /** 集中更新局部图与全局快照；internal 便于验证缓存热路径。 */
+    internal fun cacheGraph(filePath: String, modificationStamp: Long, fileGraph: CodeGraph) {
+        synchronized(graphLock) {
+            fileGraphs[filePath] = fileGraph
+            fileGraphStamps[filePath] = modificationStamp
+            // merge 也留在后台刷新任务中，补全热路径只读 volatile 快照。
+            cachedGlobalGraph = GraphBuilder.merge(fileGraphs.values.toList())
+        }
+    }
+
     fun clear() {
-        fileGraphs.clear()
-        fileGraphStamps.clear()
-        fileGraphUpdatedAt.clear()
-        cachedGlobalGraph = null
+        synchronized(refreshLock) {
+            refreshJobs.values.forEach(Job::cancel)
+            refreshJobs.clear()
+            scheduledStamps.clear()
+        }
+        synchronized(graphLock) {
+            fileGraphs.clear()
+            fileGraphStamps.clear()
+            cachedGlobalGraph = null
+        }
     }
 
     override fun dispose() {
+        scope.cancel()
         clear()
     }
 
+    private fun elapsedMillis(startedAtNanos: Long): Long =
+        (System.nanoTime() - startedAtNanos) / 1_000_000
+
     companion object {
-        private const val GRAPH_REFRESH_INTERVAL_MILLIS = 5_000L
+        private const val GRAPH_REFRESH_DELAY_MILLIS = 1_000L
 
         fun getInstance(project: Project): CodeGraphService = project.getService(CodeGraphService::class.java)
     }
 
-    private data class SourceIdentity(
+    private data class SourceSnapshot(
         val filePath: String,
-        val modificationStamp: Long
+        val modificationStamp: Long,
+        val source: String
     )
 }
+
+data class GraphContextResult(
+    val context: String,
+    val cacheHit: Boolean
+)

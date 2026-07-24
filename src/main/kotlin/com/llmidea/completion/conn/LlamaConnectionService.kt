@@ -51,6 +51,7 @@ sealed interface CompletionOutcome {
  * @param crossFileContext  跨文件上下文(可为空)
  * @param params           补全参数(nPredict/temperature/stopTokens/cachePrompt)
  * @param allowMetadataOnly 当 prefix 与 suffix 都为空时是否允许只发 metadata(llama.cpp)
+ * @param requestId         Provider 生成的端到端追踪 ID；其他调用可留空
  */
 data class FimRequestData(
     val prefix: CharSequence,
@@ -62,7 +63,9 @@ data class FimRequestData(
     val params: CompletionCallParams,
     val allowMetadataOnly: Boolean = false,
     val ragContext: CharSequence? = null,
-    val graphContext: CharSequence? = null
+    val graphContext: CharSequence? = null,
+    /** Provider 生成的端到端请求 ID；测试或非 Provider 调用可留空。 */
+    val requestId: String = ""
 )
 
 /**
@@ -166,8 +169,12 @@ class LlamaConnectionService : Disposable {
             )
         }
 
-        val reqId = UUID.randomUUID().toString().substring(0, 8)
+        val reqId = data.requestId.ifBlank { UUID.randomUUID().toString().substring(0, 8) }
         val settings = CompletionSettings.instance
+        log().info(
+            "completion.trace req=$reqId phase=request_start " +
+                "backend=${settings.backend} streaming=false"
+        )
 
         // 按 backend 构造请求并发出。
         val resp: LlamaResponse
@@ -204,7 +211,7 @@ class LlamaConnectionService : Disposable {
                             LlamaResponse.Empty
                         } else {
                             EmbeddingScheduler.instance.withCompletion {
-                                client.complete(fimPrompt, data.params)
+                                client.complete(fimPrompt, data.params, reqId)
                             }
                         }
                     }
@@ -218,6 +225,19 @@ class LlamaConnectionService : Disposable {
                 return CompletionOutcome.Unavailable(ErrorCategory.OFFLINE, "客户端异常: ${e.message}")
             }
         }
+
+        val outcomeName = when (resp) {
+            is LlamaResponse.Ok -> "content"
+            LlamaResponse.Empty -> "empty"
+            is LlamaResponse.HttpError -> "http_error"
+            is LlamaResponse.ProtocolError -> "protocol_error"
+            is LlamaResponse.ConnectError -> "connect_error"
+        }
+        val responseChars = (resp as? LlamaResponse.Ok)?.content?.length ?: 0
+        log().info(
+            "completion.trace req=$reqId phase=response outcome=$outcomeName " +
+                "serviceMs=$elapsed responseChars=$responseChars"
+        )
 
         return when (resp) {
             is LlamaResponse.Ok -> {
@@ -277,10 +297,16 @@ class LlamaConnectionService : Disposable {
             )
             return@flow
         }
-        val reqId = UUID.randomUUID().toString().substring(0, 8)
+        val reqId = data.requestId.ifBlank { UUID.randomUUID().toString().substring(0, 8) }
         val settings = CompletionSettings.instance
         var sawToken = false
         val startedAt = System.currentTimeMillis()
+        var rawChunks = 0
+        var rawChars = 0
+        log().info(
+            "completion.trace req=$reqId phase=request_start " +
+                "backend=${settings.backend} streaming=true"
+        )
 
         // DeepSeek API 回退非流式:一次性请求 → 包装成 Token + Done。
         if (settings.backend == CompletionSettings.DEEPSEEK_API_BACKEND) {
@@ -313,13 +339,28 @@ class LlamaConnectionService : Disposable {
                     recordSuccess()
                     if (resp.content.isNotEmpty()) {
                         sawToken = true
+                        rawChunks = 1
+                        rawChars = resp.content.length
+                        log().info(
+                            "completion.trace req=$reqId phase=first_token " +
+                                "ttftMs=${System.currentTimeMillis() - startedAt}"
+                        )
                         emit(StreamingEvent.Token(resp.content))
                     }
                     emit(StreamingEvent.Done)
+                    log().info(
+                        "completion.trace req=$reqId phase=stream_done " +
+                            "generationMs=${System.currentTimeMillis() - startedAt} " +
+                            "rawChunks=$rawChunks rawChars=$rawChars"
+                    )
                 }
                 LlamaResponse.Empty -> {
                     recordSuccess()
                     emit(StreamingEvent.Done)
+                    log().info(
+                        "completion.trace req=$reqId phase=stream_done outcome=empty " +
+                            "generationMs=${System.currentTimeMillis() - startedAt} rawChunks=0 rawChars=0"
+                    )
                 }
                 is LlamaResponse.HttpError -> {
                     val cat = ErrorClassifier.categoryOf(resp) ?: ErrorCategory.PROTOCOL_ERROR
@@ -357,13 +398,19 @@ class LlamaConnectionService : Disposable {
         }
         try {
             EmbeddingScheduler.instance.withCompletion {
-                client.completeStreaming(fimPrompt, data.params).collect { event ->
+                client.completeStreaming(fimPrompt, data.params, reqId).collect { event ->
                     when (event) {
                     is StreamingEvent.Token -> {
                         if (!sawToken) {
                             sawToken = true
                             recordSuccess()
+                            log().info(
+                                "completion.trace req=$reqId phase=first_token " +
+                                    "ttftMs=${System.currentTimeMillis() - startedAt}"
+                            )
                         }
+                        rawChunks++
+                        rawChars += event.content.length
                         emit(event)
                     }
                     StreamingEvent.Done -> {
@@ -371,6 +418,11 @@ class LlamaConnectionService : Disposable {
                             recordSuccess()
                         }
                         emit(event)
+                        log().info(
+                            "completion.trace req=$reqId phase=stream_done " +
+                                "generationMs=${System.currentTimeMillis() - startedAt} " +
+                                "rawChunks=$rawChunks rawChars=$rawChars"
+                        )
                     }
                     is StreamingEvent.HttpError -> {
                         com.intellij.openapi.diagnostic.logger<LlamaConnectionService>()

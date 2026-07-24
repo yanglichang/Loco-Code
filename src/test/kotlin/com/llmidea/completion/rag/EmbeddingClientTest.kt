@@ -15,7 +15,7 @@ import kotlin.test.assertIs
 /**
  * EmbeddingClient HTTP 行为集成测试,使用 JDK 内置 [HttpServer] 桩服务,不依赖平台。
  *
- * 覆盖:HTTP 200/空响应/损坏 JSON/4xx/5xx,以及向量解析正确性。
+ * 覆盖 llama.cpp 当前二维数组协议、损坏响应、4xx/5xx,以及向量解析正确性。
  */
 class EmbeddingClientTest {
 
@@ -62,7 +62,9 @@ class EmbeddingClientTest {
 
     @Test
     fun `200 with embedding returns Ok`() = runBlocking {
-        val url = startServer(ok("""{"embedding":[0.1,0.2,0.3,0.4]}"""))
+        val url = startServer(ok(
+            """[{"index":0,"embedding":[[0.1,0.2,0.3,0.4]]}]"""
+        ))
         val r = client().embed("test code", url)
         assertIs<EmbeddingResponse.Ok>(r)
         assertEquals(4, r.embedding.size)
@@ -71,15 +73,45 @@ class EmbeddingClientTest {
     }
 
     @Test
-    fun `200 with empty embedding returns Empty`() = runBlocking {
-        val url = startServer(ok("""{"embedding":[]}"""))
-        assertIs<EmbeddingResponse.Empty>(client().embed("test", url))
+    fun `200 with empty top level array returns ProtocolError`() = runBlocking {
+        val url = startServer(ok("""[]"""))
+        val result = assertIs<EmbeddingResponse.ProtocolError>(client().embed("test", url))
+        assertTrue(result.message.contains("empty_result_array"))
     }
 
     @Test
-    fun `200 with missing embedding returns Empty`() = runBlocking {
-        val url = startServer(ok("""{"model":"bge-small"}"""))
-        assertIs<EmbeddingResponse.Empty>(client().embed("test", url))
+    fun `200 without index zero returns ProtocolError`() = runBlocking {
+        val url = startServer(ok("""[{"index":1,"embedding":[[0.1]]}]"""))
+        val result = assertIs<EmbeddingResponse.ProtocolError>(client().embed("test", url))
+        assertTrue(result.message.contains("missing_index_0"))
+    }
+
+    @Test
+    fun `200 with empty embedding array returns ProtocolError`() = runBlocking {
+        val url = startServer(ok("""[{"index":0,"embedding":[]}]"""))
+        val result = assertIs<EmbeddingResponse.ProtocolError>(client().embed("test", url))
+        assertTrue(result.message.contains("empty_embedding_array"))
+    }
+
+    @Test
+    fun `200 with empty embedding vector returns ProtocolError`() = runBlocking {
+        val url = startServer(ok("""[{"index":0,"embedding":[[]]}]"""))
+        val result = assertIs<EmbeddingResponse.ProtocolError>(client().embed("test", url))
+        assertTrue(result.message.contains("empty_embedding_vector"))
+    }
+
+    @Test
+    fun `legacy object response is rejected`() = runBlocking {
+        val url = startServer(ok("""{"embedding":[0.1,0.2]}"""))
+        val result = assertIs<EmbeddingResponse.ProtocolError>(client().embed("test", url))
+        assertTrue(result.message.contains("top_level_not_array"))
+    }
+
+    @Test
+    fun `200 with non finite vector value returns ProtocolError`() = runBlocking {
+        val url = startServer(ok("""[{"index":0,"embedding":[[0.1,NaN]]}]"""))
+        val result = assertIs<EmbeddingResponse.ProtocolError>(client().embed("test", url))
+        assertTrue(result.message.contains("embedding_value"))
     }
 
     @Test

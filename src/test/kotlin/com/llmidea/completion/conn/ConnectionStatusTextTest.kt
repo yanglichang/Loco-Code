@@ -27,7 +27,7 @@ class ConnectionStatusTextTest {
     }
 
     @Test
-    fun `circuit open appends retry suffix`() {
+    fun `circuit open shows automatic retry`() {
         val st = ConnectionStatus(
             ConnectionState.OFFLINE,
             lastErrorCategory = ErrorCategory.OFFLINE,
@@ -36,7 +36,7 @@ class ConnectionStatusTextTest {
             circuitRetryAtMillis = System.currentTimeMillis() + 10_000
         )
         val (_, tip) = ConnectionStatusText.describe(st)
-        assertTrue(tip.contains("熔断中"))
+        assertTrue(tip.contains("将自动重试"))
     }
 
     @Test

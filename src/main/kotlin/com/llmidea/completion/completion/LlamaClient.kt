@@ -61,7 +61,13 @@ class LlamaClient(
     /**
      * 显式传入参数的纯函数式入口,便于单测,不依赖平台服务。
      */
-    suspend fun complete(fimPrompt: String, params: CompletionCallParams): LlamaResponse {
+    suspend fun complete(
+        fimPrompt: String,
+        params: CompletionCallParams,
+        requestId: String = ""
+    ): LlamaResponse {
+        val requestStartedAt = System.nanoTime()
+        trace(requestId, "phase=http_start streaming=false")
         val url = params.serverUrl.trimEnd('/') + "/completion"
 
         val req = CompletionRequest(
@@ -103,6 +109,10 @@ class LlamaClient(
         } catch (e: kotlinx.coroutines.CancellationException) {
             // 取消必须向上传播,不能吞掉。
             future.cancel(true)
+            trace(
+                requestId,
+                "phase=http_cancelled streaming=false httpMs=${elapsedMillis(requestStartedAt)}"
+            )
             throw e
         } catch (e: HttpTimeoutException) {
             return LlamaResponse.ConnectError("timeout: ${e.message}")
@@ -113,6 +123,11 @@ class LlamaClient(
             return LlamaResponse.ConnectError(e.message ?: "request failed")
         }
 
+        trace(
+            requestId,
+            "phase=http_response streaming=false status=${resp.statusCode()} " +
+                "httpMs=${elapsedMillis(requestStartedAt)}"
+        )
         if (resp.statusCode() != 200) {
             log.warn("llama /completion HTTP ${resp.statusCode()}")
             return LlamaResponse.HttpError(resp.statusCode(), resp.body())
@@ -146,8 +161,11 @@ class LlamaClient(
      */
     fun completeStreaming(
         fimPrompt: String,
-        params: CompletionCallParams
+        params: CompletionCallParams,
+        requestId: String = ""
     ): Flow<StreamingEvent> = flow {
+        val requestStartedAt = System.nanoTime()
+        trace(requestId, "phase=http_start streaming=true")
         val url = params.serverUrl.trimEnd('/') + "/completion"
         val req = CompletionRequest(
             prompt = fimPrompt,
@@ -189,6 +207,10 @@ class LlamaClient(
             awaitCancellable(future)
         } catch (e: kotlinx.coroutines.CancellationException) {
             future.cancel(true)
+            trace(
+                requestId,
+                "phase=http_cancelled streaming=true httpMs=${elapsedMillis(requestStartedAt)}"
+            )
             throw e
         } catch (e: HttpTimeoutException) {
             emit(StreamingEvent.ConnectError("timeout: ${e.message}"))
@@ -202,6 +224,11 @@ class LlamaClient(
             return@flow
         }
 
+        trace(
+            requestId,
+            "phase=http_headers streaming=true status=${resp.statusCode()} " +
+                "httpMs=${elapsedMillis(requestStartedAt)}"
+        )
         if (resp.statusCode() != 200) {
             log.warn("llama /completion (stream) HTTP ${resp.statusCode()}")
             resp.body().close()
@@ -263,6 +290,15 @@ class LlamaClient(
             lineStream.close()
         }
     }.flowOn(Dispatchers.IO)
+
+    private fun trace(requestId: String, details: String) {
+        if (requestId.isNotBlank()) {
+            log.info("completion.trace req=$requestId $details")
+        }
+    }
+
+    private fun elapsedMillis(startedAtNanos: Long): Long =
+        (System.nanoTime() - startedAtNanos) / 1_000_000
 
     /**
      * 探活:GET /health。true 表示服务器可达且健康。

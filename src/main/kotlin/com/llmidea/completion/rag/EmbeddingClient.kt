@@ -1,6 +1,7 @@
 package com.llmidea.completion.rag
 
 import com.google.gson.Gson
+import com.google.gson.JsonParser
 import com.intellij.openapi.diagnostic.logger
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.net.URI
@@ -18,7 +19,7 @@ import kotlin.coroutines.resumeWithException
  *
  * 复用本地 llama.cpp server,POST `{serverUrl}/embedding` 生成文本向量。
  * 请求体:`{"content":"...","embd_normalize":2}`(L2 归一化)。
- * 响应体:`{"embedding":[0.01,-0.02,...]}`(归一化浮点向量)。
+ * 响应体:`[{"index":0,"embedding":[[0.01,-0.02,...]]}]`(归一化浮点向量)。
  *
  * 实现模式与 [com.llmidea.completion.completion.LlamaClient] 一致:
  *  - `HttpClient.sendAsync` + `suspendCancellableCoroutine` 桥接可取消协程;
@@ -87,18 +88,15 @@ class EmbeddingClient(
             return EmbeddingResponse.HttpError(resp.statusCode(), resp.body())
         }
 
-        val parsed = try {
-            gson.fromJson(resp.body(), EmbeddingResponseBody::class.java)
+        val embedding = try {
+            parseEmbedding(resp.body())
         } catch (e: Exception) {
-            log.warn("embedding parse failed: ${e.message}")
-            return EmbeddingResponse.ProtocolError("解析失败: ${e.message}")
+            val reason = e.message ?: "unknown response shape"
+            log.warn("embedding.parse outcome=protocol_error reason=$reason")
+            return EmbeddingResponse.ProtocolError("解析失败:$reason")
         }
-        val embedding = parsed?.embedding
-        return if (embedding == null || embedding.isEmpty()) {
-            EmbeddingResponse.Empty
-        } else {
-            EmbeddingResponse.Ok(embedding)
-        }
+        log.debug("embedding.parse outcome=success dimension=${embedding.size}")
+        return EmbeddingResponse.Ok(embedding)
     }
 
     /**
@@ -129,11 +127,52 @@ class EmbeddingClient(
         val embd_normalize: Int
     )
 
-    // 注意:Gson 反序列化时,字段名必须与 JSON 一致。
-    // llama.cpp /embedding 返回 {"embedding": [float, ...]}
-    data class EmbeddingResponseBody(
-        val embedding: FloatArray? = null
-    )
+    /**
+     * llama.cpp 当前 `/embedding` 协议:
+     * `[{"index":0,"embedding":[[float, ...]]}]`。
+     *
+     * 不兼容历史对象/一维数组格式；服务协议变化应显式暴露为 ProtocolError，
+     * 避免静默写入错误维度的索引。
+     */
+    private fun parseEmbedding(body: String): FloatArray {
+        val root = try {
+            JsonParser.parseString(body)
+        } catch (_: Exception) {
+            throw IllegalArgumentException("invalid_json")
+        }
+        require(root.isJsonArray) { "top_level_not_array" }
+        val results = root.asJsonArray
+        require(results.size() > 0) { "empty_result_array" }
+
+        val indexedResult = results.firstOrNull { element ->
+            if (!element.isJsonObject) return@firstOrNull false
+            val index = element.asJsonObject.get("index") ?: return@firstOrNull false
+            index.isJsonPrimitive && index.asJsonPrimitive.isNumber && index.asInt == 0
+        } ?: throw IllegalArgumentException("missing_index_0")
+
+        val embeddingElement = indexedResult.asJsonObject.get("embedding")
+            ?: throw IllegalArgumentException("missing_embedding")
+        require(embeddingElement.isJsonArray) { "embedding_not_array" }
+        val embeddings = embeddingElement.asJsonArray
+        require(embeddings.size() > 0) { "empty_embedding_array" }
+
+        val vectorElement = embeddings[0]
+        require(vectorElement.isJsonArray) { "embedding_vector_not_array" }
+        val values = vectorElement.asJsonArray
+        require(values.size() > 0) { "empty_embedding_vector" }
+
+        return FloatArray(values.size()) { index ->
+            val value = values[index]
+            require(value.isJsonPrimitive && value.asJsonPrimitive.isNumber) {
+                "embedding_value_not_number_at_$index"
+            }
+            val number = value.asDouble
+            require(number.isFinite()) { "embedding_value_not_finite_at_$index" }
+            val floatValue = number.toFloat()
+            require(floatValue.isFinite()) { "embedding_value_out_of_float_range_at_$index" }
+            floatValue
+        }
+    }
 
     // endregion
 }

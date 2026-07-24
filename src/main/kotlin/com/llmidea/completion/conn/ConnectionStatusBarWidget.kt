@@ -9,6 +9,7 @@ import com.intellij.openapi.ui.popup.PopupStep
 import com.intellij.openapi.ui.popup.util.BaseListPopupStep
 import com.intellij.util.Consumer
 import com.intellij.ui.awt.RelativePoint
+import com.llmidea.completion.config.CompletionSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
@@ -44,13 +45,8 @@ class ConnectionStatusBarWidgetFactory : StatusBarWidgetFactory {
 /**
  * 连接状态 widget。文本反映当前状态。
  *
- * 点击弹出菜单:
- *  - 启动大模型(执行启动脚本,等待加载后探活)
- *  - 停止大模型(执行停止脚本,置 OFFLINE)
- *  - 重试连接(重置熔断并探活)
- *  - 打开设置…
- *
- * 启停脚本未配置时相应菜单项不可用。
+ * 普通用户只看到重试与设置；仅本地后端且配置了对应脚本时，
+ * 才显示启动/停止本地服务。
  */
 class ConnectionStatusBarWidget(
     private val project: Project?,
@@ -78,6 +74,7 @@ class ConnectionStatusBarWidget(
     }
 
     override fun getPresentation(): StatusBarWidget.WidgetPresentation = this
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun getPresentation(type: StatusBarWidget.PlatformType): StatusBarWidget.WidgetPresentation = this
 
     override fun getText(): String = text
@@ -97,30 +94,34 @@ class ConnectionStatusBarWidget(
         val items = mutableListOf<String>()
         val actions = mutableMapOf<String, () -> Unit>()
 
-        // 启动:未在运行/离线时显示
-        items.add("启动大模型")
-        actions["启动大模型"] = {
-            runBackground("启动大模型") {
-                val msg = service.startModel()
-                notify(msg)
+        val settings = CompletionSettings.instance
+        val isLocalBackend = settings.backend == CompletionSettings.LLAMA_CPP_BACKEND
+
+        if (isLocalBackend && settings.startScriptPath.isNotBlank()) {
+            items.add("启动本地服务")
+            actions["启动本地服务"] = {
+                runBackground {
+                    val msg = service.startModel()
+                    notify(msg)
+                }
             }
         }
 
-        // 停止:已连接时显示
-        items.add("停止大模型")
-        actions["停止大模型"] = {
-            runBackground("停止大模型") {
-                val msg = service.stopModel()
-                notify(msg)
+        if (isLocalBackend && settings.stopScriptPath.isNotBlank()) {
+            items.add("停止本地服务")
+            actions["停止本地服务"] = {
+                runBackground {
+                    val msg = service.stopModel()
+                    notify(msg)
+                }
             }
         }
 
-        // 重试连接:离线/错误时显示
         if (st.state == ConnectionState.OFFLINE || st.state == ConnectionState.ERROR) {
             items.add("重试连接")
             actions["重试连接"] = {
                 service.resetCircuit()
-                runBackground("重试连接") {
+                runBackground {
                     service.probe()
                 }
             }
@@ -153,7 +154,7 @@ class ConnectionStatusBarWidget(
     /**
      * 在后台协程中执行 [block];无 scope 时跳过(理论上不会发生)。
      */
-    private fun runBackground(title: String, block: suspend () -> Unit) {
+    private fun runBackground(block: suspend () -> Unit) {
         val cs = scope ?: return
         cs.launch { block() }
     }
