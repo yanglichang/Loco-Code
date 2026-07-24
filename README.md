@@ -4,7 +4,7 @@
 在编辑器光标处给出灰色 ghost text，支持智能单行/多行补全、流式输出，以及
 由 RAG 与 Code Graph 共同驱动的持久化项目上下文。
 
-当前版本：`0.4.0`
+当前版本：`0.4.2`
 
 ## 主要能力
 
@@ -102,7 +102,7 @@ README 不固定记录云端价格，具体可用模型和计费以服务提供�
 1. 执行 `.\gradlew.bat build` 和 `.\gradlew.bat buildPlugin`，或者使用已经生成的 ZIP。
 2. 在 JetBrains IDE 中打开 Settings → Plugins。
 3. 点击齿轮菜单 → Install Plugin from Disk。
-4. 选择 `build/distributions/idea-completion-plugin-0.4.0.zip` 并重启 IDE。
+4. 选择 `build/distributions/idea-completion-plugin-0.4.2.zip` 并重启 IDE。
 
 ## 构建
 
@@ -143,7 +143,7 @@ llama-server --model qwen2.5-coder-7b.Q4_K_M.gguf --port 8080 --ctx-size 32768
 llama-server --model qwen2.5-coder-7b.Q4_K_M.gguf --port 8080 --ctx-size 32768
 
 # 终端 2：embedding server（端口 8089，自动启动时无需手动执行）
-llama-server --model bge-small-en-v1.5-q8_0.gguf --embedding --port 8089
+llama-server --model bge-small-en-v1.5-q8_0.gguf --embedding --n-gpu-layers 0 --port 8089
 ```
 
 ### 启停脚本（可选）
@@ -461,6 +461,23 @@ src/main/kotlin/com/llmidea/completion/
 连续失败 3 次后熔断，指数退避 (2s → 4s → 8s → 60s)。手动触发、配置变更、测试连接时立即解除熔断。
 
 ## 验证记录
+
+0.4.2 补丁验证：
+
+- ✅ 严格探测 `/embedding` 协议，健康服务直接复用，不再重复启动
+- ✅ 精确迁移清理插件旧版重复/GPU embedding 进程，不触碰补全模型
+- ✅ 内置 BGE server 固定 CPU-only，GPU 专供主补全模型
+- ✅ 启动必须通过就绪探测，失败进程立即回收
+- ✅ 插件退出只停止自己启动的服务，复用的外部服务仅解除跟踪
+- ✅ `.\gradlew.bat test`：317 项测试通过，0 失败
+
+0.4.1 补丁验证：
+
+- ✅ Code Graph 预构建邻接索引，补全时只遍历命中的局部子图
+- ✅ 10,000 节点图的索引预热与 5 层查询约 22ms
+- ✅ 超长方法和压缩单行源码按 embedding 安全长度切块
+- ✅ embedding chunker profile 升级，安装后自动重建旧 RAG 向量
+- ✅ `.\gradlew.bat test`：313 项测试通过，0 失败
 
 0.4.0 发布前验证：
 

@@ -3,7 +3,7 @@ package com.llmidea.completion.rag
 import com.llmidea.completion.config.CompletionSettings
 
 object RagIndexProfile {
-    private const val CHUNKER_VERSION = 2
+    private const val CHUNKER_VERSION = 3
 
     fun current(settings: CompletionSettings = CompletionSettings.instance): String {
         return EmbeddingStore.sha256(

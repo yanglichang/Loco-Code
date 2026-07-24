@@ -40,4 +40,15 @@ class ProjectFileAnalyzerTest {
         assertEquals(3, artifact.chunks.size)
         assertTrue(artifact.graph.symbols.isEmpty())
     }
+
+    @Test
+    fun `minified source is split to embedding safe chunks`() {
+        val source = "x".repeat(3_500)
+
+        val artifact = ProjectFileAnalyzer.analyze(source, "bundle.txt", "text")
+
+        assertEquals(4, artifact.chunks.size)
+        assertTrue(artifact.chunks.all { it.code.length <= 1_000 })
+        assertEquals(source, artifact.chunks.joinToString("") { it.code })
+    }
 }

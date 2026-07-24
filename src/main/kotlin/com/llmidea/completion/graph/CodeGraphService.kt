@@ -238,7 +238,7 @@ class CodeGraphService : Disposable {
         val merged = LinkedHashMap<String, CodeGraph>(persistentFileGraphs.size + liveFileGraphs.size)
         merged.putAll(persistentFileGraphs)
         merged.putAll(liveFileGraphs)
-        cachedGlobalGraph = GraphBuilder.merge(merged.values.toList())
+        cachedGlobalGraph = GraphBuilder.merge(merged.values.toList()).also(CodeGraph::prepareTraversal)
     }
 
     fun clear() {

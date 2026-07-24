@@ -19,6 +19,14 @@ data class CodeGraph(
     val edges: List<GraphEdge> = emptyList()
 ) {
     /**
+     * 边端点解析和双向邻接表只构建一次。项目图加载/更新时在后台预热，
+     * 补全热路径只遍历实际命中的局部子图。
+     */
+    private val traversalIndex: TraversalIndex by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        buildTraversalIndex()
+    }
+
+    /**
      * 从某个符号出发,扩展相关符号(调用链/引用链)。
      *
      * @param symbol   起始符号名(全限定)
@@ -28,16 +36,14 @@ data class CodeGraph(
      */
     fun expandFrom(symbol: String, maxDepth: Int = 1, maxResults: Int = 10): List<GraphSymbol> {
         if (maxDepth <= 0 || symbols.isEmpty()) return emptyList()
-        if (symbol !in symbols && symbols.keys.none { it.endsWith(".$symbol") || it == symbol }) {
-            return emptyList()
-        }
+        val index = traversalIndex
 
         val visited = mutableSetOf<String>()
         val result = mutableListOf<GraphSymbol>()
         val queue: ArrayDeque<Pair<String, Int>> = ArrayDeque()
 
         // 起始:先尝试精确匹配,再尝试后缀匹配
-        val startKey = resolveSymbolKey(symbol) ?: return emptyList()
+        val startKey = index.resolve(symbol) ?: return emptyList()
 
         queue.addLast(Pair(startKey, 0))
         visited.add(startKey)
@@ -50,19 +56,8 @@ data class CodeGraph(
             }
             if (depth >= maxDepth) continue
 
-            // 沿边扩展
-            for (edge in edges) {
-                val resolvedFrom = resolveSymbolKey(edge.from)
-                val resolvedTo = resolveSymbolKey(edge.to)
-                if (resolvedFrom == current && resolvedTo != null && resolvedTo !in visited) {
-                    visited.add(resolvedTo)
-                    queue.addLast(resolvedTo to depth + 1)
-                }
-                // 反向:谁调用了我
-                if (resolvedTo == current && resolvedFrom != null && resolvedFrom !in visited) {
-                    visited.add(resolvedFrom)
-                    queue.addLast(resolvedFrom to depth + 1)
-                }
+            for (neighbor in index.adjacency[current].orEmpty()) {
+                if (visited.add(neighbor)) queue.addLast(neighbor to depth + 1)
             }
         }
 
@@ -74,13 +69,51 @@ data class CodeGraph(
      */
     fun isEmpty(): Boolean = symbols.isEmpty()
 
-    private fun resolveSymbolKey(raw: String): String? {
-        if (raw in symbols) return raw
-        val shortName = raw.substringAfterLast('.')
-        val matches = symbols.keys.filter {
-            it == raw || it.endsWith(".$raw") || it.substringAfterLast('.') == shortName
+    /** 在后台构图阶段主动触发索引构建，避免第一次补全承担全图初始化。 */
+    internal fun prepareTraversal() {
+        traversalIndex
+    }
+
+    private fun buildTraversalIndex(): TraversalIndex {
+        val keysByShortName = LinkedHashMap<String, MutableList<String>>()
+        for (key in symbols.keys) {
+            keysByShortName.getOrPut(key.substringAfterLast('.'), ::ArrayList).add(key)
         }
-        return matches.singleOrNull() ?: matches.firstOrNull()
+        val resolver = SymbolResolver(symbols.keys, keysByShortName)
+        val adjacencySets = LinkedHashMap<String, LinkedHashSet<String>>()
+        for (edge in edges) {
+            val from = resolver.resolve(edge.from) ?: continue
+            val to = resolver.resolve(edge.to) ?: continue
+            if (from == to) continue
+            adjacencySets.getOrPut(from, ::LinkedHashSet).add(to)
+            adjacencySets.getOrPut(to, ::LinkedHashSet).add(from)
+        }
+        return TraversalIndex(
+            resolver = resolver,
+            adjacency = adjacencySets.mapValues { it.value.toList() }
+        )
+    }
+
+    private data class TraversalIndex(
+        val resolver: SymbolResolver,
+        val adjacency: Map<String, List<String>>
+    ) {
+        fun resolve(raw: String): String? = resolver.resolve(raw)
+    }
+
+    private class SymbolResolver(
+        symbolKeys: Set<String>,
+        private val keysByShortName: Map<String, List<String>>
+    ) {
+        private val exactKeys = symbolKeys.toHashSet()
+
+        fun resolve(raw: String): String? {
+            if (raw in exactKeys) return raw
+            val matches = keysByShortName[raw.substringAfterLast('.')].orEmpty()
+            if (matches.isEmpty()) return null
+            if (matches.size == 1) return matches[0]
+            return matches.firstOrNull { it.endsWith(".$raw") } ?: matches[0]
+        }
     }
 }
 

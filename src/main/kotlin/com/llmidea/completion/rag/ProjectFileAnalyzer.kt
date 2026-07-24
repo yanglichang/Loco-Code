@@ -13,7 +13,8 @@ import com.llmidea.completion.graph.GraphBuilder
  */
 internal object ProjectFileAnalyzer {
 
-    private const val FALLBACK_CHUNK_LINES = 50
+    private const val MAX_CHUNK_LINES = 50
+    private const val MAX_CHUNK_CHARS = 1_000
 
     fun analyze(source: String, filePath: String, languageId: String): ParsedFileArtifact {
         if (source.isBlank()) return ParsedFileArtifact(emptyList(), CodeGraph())
@@ -30,55 +31,100 @@ internal object ProjectFileAnalyzer {
         languageId: String,
         nodes: List<AstNode>
     ): List<CodeChunk> {
+        val lines = source.lines()
         val methodNodes = nodes.filterIsInstance<AstNode.MethodNode>()
             .sortedBy { it.range.startLine }
         if (methodNodes.isNotEmpty()) {
-            return methodNodes.map { method ->
-                CodeChunk(
+            return methodNodes.flatMap { method ->
+                chunkRange(
+                    lines = lines,
                     filePath = filePath,
+                    languageId = languageId,
                     symbol = if (method.className != null) {
                         "${method.className}.${method.name}"
                     } else {
                         method.name
                     },
-                    summary = null,
-                    code = extractLines(source, method.range.startLine, method.range.endLine),
-                    lineStart = method.range.startLine,
-                    lineEnd = method.range.endLine,
-                    language = languageId
+                    requestedStart = method.range.startLine,
+                    requestedEnd = method.range.endLine
                 )
             }
         }
 
-        val lines = source.lines()
-        return buildList {
-            var start = 0
-            while (start < lines.size) {
-                val end = minOf(start + FALLBACK_CHUNK_LINES - 1, lines.lastIndex)
-                val code = lines.subList(start, end + 1).joinToString("\n")
-                if (code.isNotBlank()) {
-                    add(
-                        CodeChunk(
-                            filePath = filePath,
-                            symbol = null,
-                            summary = null,
-                            code = code,
-                            lineStart = start,
-                            lineEnd = end,
-                            language = languageId
-                        )
-                    )
-                }
-                start = end + 1
-            }
-        }
+        return chunkRange(
+            lines = lines,
+            filePath = filePath,
+            languageId = languageId,
+            symbol = null,
+            requestedStart = 0,
+            requestedEnd = lines.lastIndex
+        )
     }
 
-    private fun extractLines(source: String, startLine: Int, endLine: Int): String {
-        val lines = source.lines()
-        val start = startLine.coerceIn(0, lines.lastIndex)
-        val end = endLine.coerceIn(start, lines.lastIndex)
-        return lines.subList(start, end + 1).joinToString("\n")
+    /**
+     * Embedding 模型的上下文窗口远小于补全模型。除了限制行数，还必须限制字符数；
+     * 否则压缩后的单行源码或超长方法会让本地 embedding 服务直接返回 HTTP 500。
+     */
+    private fun chunkRange(
+        lines: List<String>,
+        filePath: String,
+        languageId: String,
+        symbol: String?,
+        requestedStart: Int,
+        requestedEnd: Int
+    ): List<CodeChunk> {
+        if (lines.isEmpty()) return emptyList()
+        val start = requestedStart.coerceIn(0, lines.lastIndex)
+        val end = requestedEnd.coerceIn(start, lines.lastIndex)
+        val chunks = mutableListOf<CodeChunk>()
+        val buffer = StringBuilder()
+        var chunkStart = start
+        var chunkEnd = start
+
+        fun addChunk(code: String, lineStart: Int, lineEnd: Int) {
+            if (code.isBlank()) return
+            chunks += CodeChunk(
+                filePath = filePath,
+                symbol = symbol,
+                summary = null,
+                code = code,
+                lineStart = lineStart,
+                lineEnd = lineEnd,
+                language = languageId
+            )
+        }
+
+        fun flush() {
+            addChunk(buffer.toString(), chunkStart, chunkEnd)
+            buffer.setLength(0)
+        }
+
+        for (lineIndex in start..end) {
+            val line = lines[lineIndex]
+            if (line.length > MAX_CHUNK_CHARS) {
+                flush()
+                line.chunked(MAX_CHUNK_CHARS).forEach { part ->
+                    addChunk(part, lineIndex, lineIndex)
+                }
+                chunkStart = lineIndex + 1
+                continue
+            }
+
+            val addedChars = line.length + if (buffer.isEmpty()) 0 else 1
+            val lineCount = if (buffer.isEmpty()) 1 else lineIndex - chunkStart + 1
+            if (buffer.isNotEmpty() &&
+                (buffer.length + addedChars > MAX_CHUNK_CHARS || lineCount > MAX_CHUNK_LINES)
+            ) {
+                flush()
+                chunkStart = lineIndex
+            }
+            if (buffer.isEmpty()) chunkStart = lineIndex
+            if (buffer.isNotEmpty()) buffer.append('\n')
+            buffer.append(line)
+            chunkEnd = lineIndex
+        }
+        flush()
+        return chunks
     }
 }
 

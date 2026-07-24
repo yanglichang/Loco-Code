@@ -89,7 +89,7 @@ class EmbeddingClient(
         }
 
         val embedding = try {
-            parseEmbedding(resp.body())
+            parseEmbeddingResponse(resp.body())
         } catch (e: Exception) {
             val reason = e.message ?: "unknown response shape"
             log.warn("embedding.parse outcome=protocol_error reason=$reason")
@@ -127,54 +127,56 @@ class EmbeddingClient(
         val embd_normalize: Int
     )
 
-    /**
-     * llama.cpp 当前 `/embedding` 协议:
-     * `[{"index":0,"embedding":[[float, ...]]}]`。
-     *
-     * 不兼容历史对象/一维数组格式；服务协议变化应显式暴露为 ProtocolError，
-     * 避免静默写入错误维度的索引。
-     */
-    private fun parseEmbedding(body: String): FloatArray {
-        val root = try {
-            JsonParser.parseString(body)
-        } catch (_: Exception) {
-            throw IllegalArgumentException("invalid_json")
-        }
-        require(root.isJsonArray) { "top_level_not_array" }
-        val results = root.asJsonArray
-        require(results.size() > 0) { "empty_result_array" }
+    // endregion
 
-        val indexedResult = results.firstOrNull { element ->
-            if (!element.isJsonObject) return@firstOrNull false
-            val index = element.asJsonObject.get("index") ?: return@firstOrNull false
-            index.isJsonPrimitive && index.asJsonPrimitive.isNumber && index.asInt == 0
-        } ?: throw IllegalArgumentException("missing_index_0")
-
-        val embeddingElement = indexedResult.asJsonObject.get("embedding")
-            ?: throw IllegalArgumentException("missing_embedding")
-        require(embeddingElement.isJsonArray) { "embedding_not_array" }
-        val embeddings = embeddingElement.asJsonArray
-        require(embeddings.size() > 0) { "empty_embedding_array" }
-
-        val vectorElement = embeddings[0]
-        require(vectorElement.isJsonArray) { "embedding_vector_not_array" }
-        val values = vectorElement.asJsonArray
-        require(values.size() > 0) { "empty_embedding_vector" }
-
-        return FloatArray(values.size()) { index ->
-            val value = values[index]
-            require(value.isJsonPrimitive && value.asJsonPrimitive.isNumber) {
-                "embedding_value_not_number_at_$index"
+    companion object {
+        /**
+         * 严格解析当前 llama.cpp embedding 协议：
+         * `[{"index":0,"embedding":[[float, ...]]}]`。
+         *
+         * 不兼容历史对象/一维数组格式。runner 复用已有端口前也调用这里，
+         * 避免把普通补全 server 误认为 embedding server。
+         */
+        internal fun parseEmbeddingResponse(body: String): FloatArray {
+            val root = try {
+                JsonParser.parseString(body)
+            } catch (_: Exception) {
+                throw IllegalArgumentException("invalid_json")
             }
-            val number = value.asDouble
-            require(number.isFinite()) { "embedding_value_not_finite_at_$index" }
-            val floatValue = number.toFloat()
-            require(floatValue.isFinite()) { "embedding_value_out_of_float_range_at_$index" }
-            floatValue
+            require(root.isJsonArray) { "top_level_not_array" }
+            val results = root.asJsonArray
+            require(results.size() > 0) { "empty_result_array" }
+
+            val indexedResult = results.firstOrNull { element ->
+                if (!element.isJsonObject) return@firstOrNull false
+                val index = element.asJsonObject.get("index") ?: return@firstOrNull false
+                index.isJsonPrimitive && index.asJsonPrimitive.isNumber && index.asInt == 0
+            } ?: throw IllegalArgumentException("missing_index_0")
+
+            val embeddingElement = indexedResult.asJsonObject.get("embedding")
+                ?: throw IllegalArgumentException("missing_embedding")
+            require(embeddingElement.isJsonArray) { "embedding_not_array" }
+            val embeddings = embeddingElement.asJsonArray
+            require(embeddings.size() > 0) { "empty_embedding_array" }
+
+            val vectorElement = embeddings[0]
+            require(vectorElement.isJsonArray) { "embedding_vector_not_array" }
+            val values = vectorElement.asJsonArray
+            require(values.size() > 0) { "empty_embedding_vector" }
+
+            return FloatArray(values.size()) { index ->
+                val value = values[index]
+                require(value.isJsonPrimitive && value.asJsonPrimitive.isNumber) {
+                    "embedding_value_not_number_at_$index"
+                }
+                val number = value.asDouble
+                require(number.isFinite()) { "embedding_value_not_finite_at_$index" }
+                val floatValue = number.toFloat()
+                require(floatValue.isFinite()) { "embedding_value_out_of_float_range_at_$index" }
+                floatValue
+            }
         }
     }
-
-    // endregion
 }
 
 /**

@@ -2,6 +2,8 @@ package com.llmidea.completion.graph
 
 import com.llmidea.completion.ast.AstNode
 import com.llmidea.completion.ast.SourceRange
+import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
+import java.time.Duration
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -140,5 +142,25 @@ class GraphBuilderTest {
 
         assertEquals(2, related.size)
         assertEquals(related.map { it.name }.toSet().size, related.size)
+    }
+
+    @Test
+    fun `large graph lookup uses prepared adjacency index`() {
+        val nodeCount = 10_000
+        val names = (0 until nodeCount).map { "LargeService$it.step" }
+        val graph = CodeGraph(
+            symbols = names.associateWith { name ->
+                GraphSymbol(name, "method", "$name.kt", SourceRange(0, 2))
+            },
+            edges = names.zipWithNext { from, to ->
+                GraphEdge(from, to, EdgeKind.CALL)
+            }
+        )
+
+        assertTimeoutPreemptively(Duration.ofSeconds(2)) {
+            graph.prepareTraversal()
+            val related = graph.expandFrom(names[0], maxDepth = 5, maxResults = 50)
+            assertEquals(names.subList(1, 6), related.map { it.name })
+        }
     }
 }
