@@ -1,0 +1,18 @@
+# Gradle
+.gradle/
+build/
+
+# IntelliJ Platform Gradle plugin 缓存与沙盒
+.intellijPlatform/
+
+# 构建日志
+*.log
+
+# IDE
+.idea/
+*.iml
+out/
+
+# OS
+.DS_Store
+Thumbs.db

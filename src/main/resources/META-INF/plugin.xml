@@ -1,0 +1,67 @@
+<idea-plugin>
+    <id>com.llmidea.completion</id>
+    <name>LLM Idea Completion</name>
+    <vendor email="dev@local" url="https://local">Local</vendor>
+
+    <description><![CDATA[
+        Local llama.cpp-powered inline code completion for JetBrains IDEs.
+        Connects to a local llama-server (Qwen2.5-Coder 7B + speculative draft)
+        and provides ghost-text suggestions at the cursor.
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.lang</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <!-- 应用级服务:统一持有 LlamaClient、连接状态机和熔断/退避。 -->
+        <applicationService
+            serviceImplementation="com.llmidea.completion.conn.LlamaConnectionService"/>
+        <!-- 第五阶段:API key 安全存储(走系统 keystore,不落盘 XML) -->
+        <applicationService
+            serviceImplementation="com.llmidea.completion.config.ApiKeyStore"/>
+        <!-- Phase 1:Code Graph 代码知识图谱服务(AST 符号调用图) -->
+        <projectService
+            serviceImplementation="com.llmidea.completion.graph.CodeGraphService"/>
+        <!-- Phase 1:RAG 向量存储服务(SQLite + Kotlin 余弦相似度) -->
+        <projectService
+            serviceImplementation="com.llmidea.completion.rag.EmbeddingStore"/>
+        <projectService
+            serviceImplementation="com.llmidea.completion.rag.RagProjectIndexService"/>
+        <postStartupActivity
+            implementation="com.llmidea.completion.rag.RagAutoIndexActivity"/>
+        <!-- Phase 1:Embedding server 启停器(内置 bge-small GGUF 模型) -->
+        <applicationService
+            serviceImplementation="com.llmidea.completion.rag.EmbeddingServerRunner"/>
+        <applicationService
+            serviceImplementation="com.llmidea.completion.rag.EmbeddingScheduler"/>
+        <applicationConfigurable
+            parentId="tools"
+            instance="com.llmidea.completion.config.CompletionConfigurable"
+            id="com.llmidea.completion.config"
+            displayName="LLM Idea Completion"
+            nonDefaultProject="true"/>
+        <!-- 233 平台 EP:com.intellij.inline.completion.provider;
+             id 必须与 LlamaCompletionProvider.id 一致 -->
+        <inline.completion.provider
+            id="com.llmidea.completion.completion.LlamaCompletionProvider"
+            order="first"
+            implementation="com.llmidea.completion.completion.LlamaCompletionProvider"/>
+
+        <!-- 手动补全失败提示用,2023.3 起用 notificationGroup 扩展点注册。 -->
+        <notificationGroup id="LlmIdea" displayType="BALLOON"/>
+
+        <!-- 状态栏连接状态指示器。 -->
+        <statusBarWidgetFactory id="LlmIdea.ConnectionWidget"
+                                implementation="com.llmidea.completion.conn.ConnectionStatusBarWidgetFactory"/>
+    </extensions>
+
+    <actions>
+        <action id="LlmIdea.TriggerCompletion"
+                class="com.llmidea.completion.action.TriggerCompletionAction"
+                text="Trigger LLM Completion"
+                description="Manually request an inline completion at the cursor">
+            <!-- 修饰符必须小写(alt),否则 action 注册报 "first-keystroke has invalid value" -->
+            <keyboard-shortcut keymap="$default" first-keystroke="alt BACK_SLASH"/>
+        </action>
+    </actions>
+</idea-plugin>
