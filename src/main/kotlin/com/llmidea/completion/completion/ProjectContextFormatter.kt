@@ -38,7 +38,11 @@ internal object ProjectContextFormatter {
             }
         }
         val ranked = candidates.values.sortedWith(
-            compareByDescending<RankedCandidate> { it.score }.thenBy { it.order }
+            compareByDescending<RankedCandidate> { it.score }
+                .thenBy { it.chunk.filePath }
+                .thenBy { it.chunk.lineStart }
+                .thenBy { it.chunk.lineEnd }
+                .thenBy { it.order }
         )
         val title = "// project context (ranked by graph + similarity):\n"
         if (title.length >= maxChars) return ""

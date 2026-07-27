@@ -140,7 +140,11 @@ class LlamaClient(
             return LlamaResponse.ProtocolError("解析失败: ${e.message}")
         }
         val content = parsed?.content
-        return if (content.isNullOrBlank()) LlamaResponse.Empty else LlamaResponse.Ok(content)
+        return if (content.isNullOrBlank()) {
+            LlamaResponse.Empty
+        } else {
+            LlamaResponse.Ok(content, parsed.toModelMetrics())
+        }
     }
 
     /**
@@ -268,6 +272,9 @@ class LlamaClient(
                 if (!content.isNullOrEmpty()) {
                     emit(StreamingEvent.Token(content))
                 }
+                chunk?.toModelMetrics()?.let { metrics ->
+                    emit(StreamingEvent.Metrics(metrics))
+                }
                 if (chunk?.stop == true) {
                     emit(StreamingEvent.Done)
                     return@flow
@@ -368,9 +375,14 @@ class LlamaClient(
         val content: String? = null,
         val tokens_predicted: Int = 0,
         val tokens_evaluated: Int = 0,
+        val tokens_cached: Int = 0,
+        val timings: CompletionTimings? = null,
         /** 每个生成 token 的候选概率列表(Phase 2:n_probs>0 时返回)。 */
         val completion_probabilities: List<List<TokenProb>>? = null
-    )
+    ) {
+        fun toModelMetrics(): CompletionModelMetrics? =
+            timings?.toModelMetrics(tokens_cached)
+    }
 
     /** llama.cpp /completion 返回的单个 token 的概率条目。 */
     data class TokenProb(
@@ -381,8 +393,39 @@ class LlamaClient(
     /** llama.cpp 流式响应中的单个 SSE data 块。 */
     data class StreamingChunk(
         val content: String? = null,
-        val stop: Boolean? = null
-    )
+        val stop: Boolean? = null,
+        val tokens_cached: Int = 0,
+        val timings: CompletionTimings? = null
+    ) {
+        fun toModelMetrics(): CompletionModelMetrics? =
+            timings?.toModelMetrics(tokens_cached)
+    }
+
+    /**
+     * llama.cpp 响应中的模型计时。字段名保持服务端 snake_case，
+     * 仅用于生成不含代码正文的缓存/推理诊断日志。
+     */
+    data class CompletionTimings(
+        val cache_n: Int = 0,
+        val prompt_n: Int = 0,
+        val prompt_ms: Double = 0.0,
+        val predicted_n: Int = 0,
+        val predicted_ms: Double = 0.0,
+        val draft_n: Int = 0,
+        val draft_n_accepted: Int = 0
+    ) {
+        fun toModelMetrics(tokensCached: Int): CompletionModelMetrics =
+            CompletionModelMetrics(
+                cacheTokens = cache_n.coerceAtLeast(0),
+                evaluatedTokens = prompt_n.coerceAtLeast(0),
+                promptEvalMs = prompt_ms.coerceAtLeast(0.0),
+                predictedTokens = predicted_n.coerceAtLeast(0),
+                predictedMs = predicted_ms.coerceAtLeast(0.0),
+                draftTokens = draft_n.coerceAtLeast(0),
+                draftAcceptedTokens = draft_n_accepted.coerceAtLeast(0),
+                serverCachedTokens = tokensCached.coerceAtLeast(0)
+            )
+    }
 
     // endregion
 }
@@ -426,7 +469,10 @@ data class CompletionCallParams(
  * - [ConnectError]:连不上或超时
  */
 sealed interface LlamaResponse {
-    data class Ok(val content: String) : LlamaResponse
+    data class Ok(
+        val content: String,
+        val metrics: CompletionModelMetrics? = null
+    ) : LlamaResponse
     object Empty : LlamaResponse
     data class HttpError(val code: Int, val body: String) : LlamaResponse
     data class ProtocolError(val message: String) : LlamaResponse
@@ -438,7 +484,7 @@ sealed interface LlamaResponse {
  * 逐 token 推送到 inline completion ghost text。
  *
  * 顺序约定:
- *  - 正常流:`Token* → Done`;
+ *  - 正常流:`Token* → Metrics? → Done`;
  *  - 空结果:直接 `Done`(无 Token);
  *  - 错误:`HttpError` / `ConnectError` / `ProtocolError` 之一,之后不再 emit。
  *
@@ -448,6 +494,8 @@ sealed interface LlamaResponse {
 sealed interface StreamingEvent {
     /** 一个 token 增量。 */
     data class Token(val content: String) : StreamingEvent
+    /** llama.cpp 最终 SSE 块携带的缓存命中与模型计时，不包含代码正文。 */
+    data class Metrics(val metrics: CompletionModelMetrics) : StreamingEvent
     /** 流正常结束(server 发出 stop=true 或 SSE 结束)。 */
     object Done : StreamingEvent
     /** HTTP 非 200。 */
@@ -456,4 +504,24 @@ sealed interface StreamingEvent {
     data class ProtocolError(val message: String) : StreamingEvent
     /** 连不上或读流中途断开。 */
     data class ConnectError(val message: String) : StreamingEvent
+}
+
+/**
+ * llama.cpp 单次补全的缓存和推理统计。所有数值均来自服务端响应，
+ * 可安全写入诊断日志，不包含 prompt 或补全文本。
+ */
+data class CompletionModelMetrics(
+    val cacheTokens: Int,
+    val evaluatedTokens: Int,
+    val promptEvalMs: Double,
+    val predictedTokens: Int,
+    val predictedMs: Double,
+    val draftTokens: Int,
+    val draftAcceptedTokens: Int,
+    val serverCachedTokens: Int
+) {
+    val promptTokens: Int get() = cacheTokens + evaluatedTokens
+    val cacheHit: Boolean get() = cacheTokens > 0
+    val cacheHitPercent: Int
+        get() = if (promptTokens <= 0) 0 else (cacheTokens * 100L / promptTokens).toInt()
 }

@@ -224,7 +224,9 @@ class CompletionConfigurable : Configurable {
             selectedItem = SettingsUiLabels.completionStrategyLabel(settings.completionStrategy)
         }
         includeMetadataCheck = JBCheckBox("加入文件名和语言信息", settings.includeMetadata)
-        cachePromptCheck = JBCheckBox("启用 Prompt 缓存", settings.cachePrompt)
+        cachePromptCheck = JBCheckBox("加速连续补全（推荐）", settings.cachePrompt).apply {
+            toolTipText = "本地模型复用已经处理过的相似代码上下文，降低连续补全的首字延迟"
+        }
         streamingCheck = JBCheckBox("启用流式输出", settings.streaming)
         crossFileContextCombo = ComboBox(
             arrayOf(
@@ -289,6 +291,7 @@ class CompletionConfigurable : Configurable {
         apiKeyPanel.isVisible = !local
         localAdvancedPanel.isVisible = local
         apiAdvancedPanel.isVisible = !local
+        cachePromptCheck.isEnabled = local
         projectContextCheck.text = if (local) {
             "使用项目上下文（推荐）"
         } else {

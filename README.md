@@ -4,7 +4,7 @@
 在编辑器光标处给出灰色 ghost text，支持智能单行/多行补全、流式输出，以及
 由 RAG 与 Code Graph 共同驱动的持久化项目上下文。
 
-当前版本：`0.4.2`
+当前版本：`0.4.3`
 
 ## 主要能力
 
@@ -15,6 +15,7 @@
 - 文件保存后增量更新；删除、移动、重命名和 Git 批量切换自动校准。
 - 补全时从当前方法或类出发查询调用图，双向递归最多 5 层。
 - Graph 与 RAG 结果合并打分、去重后再按上下文预算发送给模型。
+- 本地模型默认复用相似 Prompt 的 KV Cache，连续补全显著降低首字延迟。
 - 补全热路径不访问 SQLite，也不执行跨文件 `PsiReference.resolve`。
 
 ## 架构
@@ -102,7 +103,7 @@ README 不固定记录云端价格，具体可用模型和计费以服务提供�
 1. 执行 `.\gradlew.bat build` 和 `.\gradlew.bat buildPlugin`，或者使用已经生成的 ZIP。
 2. 在 JetBrains IDE 中打开 Settings → Plugins。
 3. 点击齿轮菜单 → Install Plugin from Disk。
-4. 选择 `build/distributions/idea-completion-plugin-0.4.2.zip` 并重启 IDE。
+4. 选择 `build/distributions/idea-completion-plugin-0.4.3.zip` 并重启 IDE。
 
 ## 构建
 
@@ -269,7 +270,9 @@ IDE 右下角状态栏显示连接状态：
 | `graph.refresh` | 未保存文档的内存 Graph 刷新、过期丢弃和解析耗时 |
 
 重点看 `completion.trace ... phase=context` 中的 `snapshotMs`、`crossFileMs`、
-`ragLookupMs`、`graphLookupMs`、`prepMs`，以及最终 `totalMs`。如果
+`ragLookupMs`、`graphLookupMs`、`prepMs`，`phase=prompt` 中的 `promptChars`
+和 `cachePrompt`，以及 `phase=model_timing` 中的 `cacheHit`、`cacheTokens`、
+`evaluatedTokens`、`promptEvalMs`。如果
 `prepMs` 很低但 `totalMs` 很高，瓶颈通常在模型推理或网络；如果
 `graphLookupMs` 持续偏高，则需要检查项目缓存规模和 Graph 命中数量。
 
@@ -330,7 +333,7 @@ Embedding 端口等实现参数默认隐藏在开发者设置中。
 | Completion strategy | `SMART` | 自动判断单行/多行，也可开发者强制覆盖 |
 | Max new lines | `64` | 补全结果最大行数 |
 | 文件元信息 | ✅ | 在 prompt 中加入文件名/语言 ID |
-| Prompt 缓存 | ❌ | llama.cpp cache_prompt |
+| 加速连续补全 | ✅ | 仅本地 llama.cpp；复用相似 Prompt 的 KV Cache |
 | 流式补全 | ❌ | SSE 逐 token 推送 |
 
 ### 开发者：跨文件上下文
@@ -461,6 +464,15 @@ src/main/kotlin/com/llmidea/completion/
 连续失败 3 次后熔断，指数退避 (2s → 4s → 8s → 60s)。手动触发、配置变更、测试连接时立即解除熔断。
 
 ## 验证记录
+
+0.4.3 补丁验证：
+
+- ✅ 本地 llama.cpp 默认开启 `cache_prompt`，DeepSeek 后端不使用该参数
+- ✅ 相同分数的项目上下文使用稳定文件顺序，提高连续请求缓存命中率
+- ✅ 调用日志记录 Prompt 字符数、缓存命中 token、实际计算 token 和模型计时
+- ✅ 设置界面使用「加速连续补全（推荐）」隐藏 KV Cache 实现细节
+- ✅ `.\gradlew.bat clean build`：320 项测试通过，0 失败
+- ✅ `.\gradlew.bat buildPlugin`：生成 0.4.3 可安装 ZIP
 
 0.4.2 补丁验证：
 

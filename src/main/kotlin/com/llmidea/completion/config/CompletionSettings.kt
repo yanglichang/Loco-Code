@@ -90,10 +90,11 @@ class CompletionSettings : PersistentStateComponent<CompletionSettings> {
      * 开启后在请求中发送 `cache_prompt: true`,server 会复用上一次
      * prompt 前缀的 KV cache,只计算新增 token,显著降低连续相似
      * 请求的首字延迟。
-     * 默认关闭:多文件共享同一 server 时缓存命中率低,需要用户
-     * 根据自己的使用场景决定是否开启。
+     * 默认开启:本插件的本地服务使用单 slot,连续编辑通常具有很长
+     * 的公共 prompt 前缀；切换文件或上下文变化时由 llama.cpp
+     * 自动回退为完整计算。
      */
-    var cachePrompt: Boolean = false
+    var cachePrompt: Boolean = true
 
     /**
      * 是否启用流式补全(第四阶段)。

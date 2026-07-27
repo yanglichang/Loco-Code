@@ -7,6 +7,11 @@ import kotlin.test.assertTrue
 class CompletionSettingsTest {
 
     @Test
+    fun `prompt cache defaults to enabled for local completion`() {
+        assertTrue(CompletionSettings().cachePrompt)
+    }
+
+    @Test
     fun `normalize caps externally edited large values`() {
         val settings = CompletionSettings().apply {
             contextChars = Int.MAX_VALUE

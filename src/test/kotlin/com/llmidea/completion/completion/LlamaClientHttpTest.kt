@@ -85,6 +85,36 @@ class LlamaClientHttpTest {
     }
 
     @Test
+    fun `non streaming response exposes prompt cache metrics`() = runBlocking {
+        val url = startServer(ok(
+            """
+            {
+              "content":"result",
+              "tokens_cached":159,
+              "timings":{
+                "cache_n":82,
+                "prompt_n":1,
+                "prompt_ms":68.792,
+                "predicted_n":7,
+                "predicted_ms":120.5,
+                "draft_n":6,
+                "draft_n_accepted":5
+              }
+            }
+            """.trimIndent()
+        ))
+
+        val response = assertIs<LlamaResponse.Ok>(client().complete("prompt", params(url)))
+        val metrics = assertNotNull(response.metrics)
+        assertTrue(metrics.cacheHit)
+        assertEquals(83, metrics.promptTokens)
+        assertEquals(98, metrics.cacheHitPercent)
+        assertEquals(82, metrics.cacheTokens)
+        assertEquals(1, metrics.evaluatedTokens)
+        assertEquals(159, metrics.serverCachedTokens)
+    }
+
+    @Test
     fun `200 with blank content returns Empty`() = runBlocking {
         val url = startServer(ok("""{"content":"   ","tokens_predicted":0,"tokens_evaluated":0}"""))
         assertIs<LlamaResponse.Empty>(client().complete("prompt", params(url)))
@@ -304,6 +334,27 @@ class LlamaClientHttpTest {
         val events = client().completeStreaming("prompt", params(url)).toList()
         assertEquals(1, events.size)
         assertIs<StreamingEvent.Done>(events[0])
+    }
+
+    @Test
+    fun `streaming final chunk emits cache metrics before Done`() = runBlocking {
+        val finalChunk =
+            """{"content":"","stop":true,"tokens_cached":159,"timings":{"cache_n":82,"prompt_n":1,"prompt_ms":68.792,"predicted_n":7,"predicted_ms":120.5,"draft_n":6,"draft_n_accepted":5}}"""
+        val url = startServer(sseChunks(listOf(
+            """{"content":"x","stop":false}""",
+            finalChunk
+        ), finalStop = false))
+
+        val events = client().completeStreaming("prompt", params(url)).toList()
+
+        assertEquals(3, events.size)
+        assertIs<StreamingEvent.Token>(events[0])
+        val metrics = assertIs<StreamingEvent.Metrics>(events[1]).metrics
+        assertTrue(metrics.cacheHit)
+        assertEquals(82, metrics.cacheTokens)
+        assertEquals(1, metrics.evaluatedTokens)
+        assertEquals(98, metrics.cacheHitPercent)
+        assertIs<StreamingEvent.Done>(events[2])
     }
 
     @Test

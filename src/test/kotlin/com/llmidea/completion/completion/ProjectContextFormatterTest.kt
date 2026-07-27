@@ -61,6 +61,26 @@ class ProjectContextFormatterTest {
         assertTrue(result.contains("[graph+rag]"))
     }
 
+    @Test
+    fun `equal scores use stable file ordering independent of retrieval order`() {
+        val alpha = chunk("Alpha.kt", "Alpha.run", "fun run() = 1")
+        val beta = chunk("Beta.kt", "Beta.run", "fun run() = 2")
+
+        val first = ProjectContextFormatter.formatRankedProjectChunks(
+            ragChunks = listOf(ScoredChunk(beta, 0.8f), ScoredChunk(alpha, 0.8f)),
+            graphChunks = emptyList(),
+            maxChars = 1000
+        )
+        val second = ProjectContextFormatter.formatRankedProjectChunks(
+            ragChunks = listOf(ScoredChunk(alpha, 0.8f), ScoredChunk(beta, 0.8f)),
+            graphChunks = emptyList(),
+            maxChars = 1000
+        )
+
+        assertEquals(first, second)
+        assertTrue(first.indexOf("Alpha.run") < first.indexOf("Beta.run"))
+    }
+
     private fun chunk(file: String, symbol: String, code: String) = CodeChunk(
         filePath = file,
         symbol = symbol,

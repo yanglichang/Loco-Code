@@ -253,7 +253,8 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
             nPredict = executionPolicy.nPredict,
             temperature = settings.temperature,
             stopTokens = executionPolicy.stopTokens,
-            cachePrompt = settings.cachePrompt
+            cachePrompt = settings.backend == CompletionSettings.LLAMA_CPP_BACKEND &&
+                settings.cachePrompt
         )
 
         // 第五阶段:构造 FimRequestData,由 service 按 backend 路由。
@@ -287,7 +288,8 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
                 "crossFileMs=$crossFileMs ragLookupMs=$ragLookupMs " +
                 "ragHit=${cachedRagContext.isNotBlank()} graphLookupMs=$graphLookupMs " +
                 "graphHit=${graphResult.cacheHit} graphSymbols=${graphResult.relatedSymbols.size} " +
-                "graphChunks=${graphChunks.size} graphChars=${graphContext.length} prepMs=$prepMs"
+                "graphChunks=${graphChunks.size} graphChars=${graphContext.length} " +
+                "cachePrompt=${params.cachePrompt} prepMs=$prepMs"
         )
 
         if (settings.streaming) {
@@ -482,6 +484,9 @@ class LlamaCompletionProvider : DebouncedInlineCompletionProvider() {
                                     ) {
                                         flushIncremental()
                                     }
+                                }
+                                is StreamingEvent.Metrics -> {
+                                    // 连接服务已写入缓存/推理诊断日志，不生成 UI 文本。
                                 }
                                 StreamingEvent.Done -> {
                                     completed = true

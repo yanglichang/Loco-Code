@@ -3,6 +3,7 @@ package com.llmidea.completion.conn
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.llmidea.completion.completion.CompletionCallParams
+import com.llmidea.completion.completion.CompletionModelMetrics
 import com.llmidea.completion.completion.FimPromptBuilder
 import com.llmidea.completion.completion.LlamaClient
 import com.llmidea.completion.completion.LlamaResponse
@@ -173,7 +174,7 @@ class LlamaConnectionService : Disposable {
         val settings = CompletionSettings.instance
         log().info(
             "completion.trace req=$reqId phase=request_start " +
-                "backend=${settings.backend} streaming=false"
+                "backend=${settings.backend} streaming=false cachePrompt=${data.params.cachePrompt}"
         )
 
         // 按 backend 构造请求并发出。
@@ -190,6 +191,12 @@ class LlamaConnectionService : Disposable {
                             if (context == null) {
                                 LlamaResponse.Empty
                             } else {
+                                logPromptShape(
+                                    reqId = reqId,
+                                    backend = settings.backend,
+                                    promptChars = context.prefix.length + context.suffix.length,
+                                    data = data
+                                )
                                 openAiClient.complete(
                                     context.prefix, context.suffix,
                                     data.params, apiKey, settings.apiBaseUrl, settings.apiModel
@@ -210,6 +217,12 @@ class LlamaConnectionService : Disposable {
                         if (fimPrompt == null) {
                             LlamaResponse.Empty
                         } else {
+                            logPromptShape(
+                                reqId = reqId,
+                                backend = settings.backend,
+                                promptChars = fimPrompt.length,
+                                data = data
+                            )
                             EmbeddingScheduler.instance.withCompletion {
                                 client.complete(fimPrompt, data.params, reqId)
                             }
@@ -238,6 +251,7 @@ class LlamaConnectionService : Disposable {
             "completion.trace req=$reqId phase=response outcome=$outcomeName " +
                 "serviceMs=$elapsed responseChars=$responseChars"
         )
+        (resp as? LlamaResponse.Ok)?.metrics?.let { logModelMetrics(reqId, it) }
 
         return when (resp) {
             is LlamaResponse.Ok -> {
@@ -305,7 +319,7 @@ class LlamaConnectionService : Disposable {
         var rawChars = 0
         log().info(
             "completion.trace req=$reqId phase=request_start " +
-                "backend=${settings.backend} streaming=true"
+                "backend=${settings.backend} streaming=true cachePrompt=${data.params.cachePrompt}"
         )
 
         // DeepSeek API 回退非流式:一次性请求 → 包装成 Token + Done。
@@ -321,6 +335,12 @@ class LlamaConnectionService : Disposable {
                 emit(StreamingEvent.Done)
                 return@flow
             }
+            logPromptShape(
+                reqId = reqId,
+                backend = settings.backend,
+                promptChars = context.prefix.length + context.suffix.length,
+                data = data
+            )
             val resp = try {
                 openAiClient.complete(
                     context.prefix, context.suffix,
@@ -396,6 +416,12 @@ class LlamaConnectionService : Disposable {
             emit(StreamingEvent.Done)
             return@flow
         }
+        logPromptShape(
+            reqId = reqId,
+            backend = settings.backend,
+            promptChars = fimPrompt.length,
+            data = data
+        )
         try {
             EmbeddingScheduler.instance.withCompletion {
                 client.completeStreaming(fimPrompt, data.params, reqId).collect { event ->
@@ -412,6 +438,9 @@ class LlamaConnectionService : Disposable {
                         rawChunks++
                         rawChars += event.content.length
                         emit(event)
+                    }
+                    is StreamingEvent.Metrics -> {
+                        logModelMetrics(reqId, event.metrics)
                     }
                     StreamingEvent.Done -> {
                         if (!sawToken) {
@@ -456,6 +485,41 @@ class LlamaConnectionService : Disposable {
             emit(StreamingEvent.ConnectError(e.message ?: "流式请求异常"))
         }
     }
+
+    private fun logPromptShape(
+        reqId: String,
+        backend: String,
+        promptChars: Int,
+        data: FimRequestData
+    ) {
+        log().info(
+            "completion.trace req=$reqId phase=prompt backend=$backend " +
+                "promptChars=$promptChars prefixSourceChars=${data.prefix.length} " +
+                "suffixSourceChars=${data.suffix.length} metadataChars=${data.metadata.lengthOrZero()} " +
+                "crossFileChars=${data.crossFileContext.lengthOrZero()} " +
+                "ragChars=${data.ragContext.lengthOrZero()} graphChars=${data.graphContext.lengthOrZero()} " +
+                "nPredict=${data.params.nPredict} cachePrompt=${data.params.cachePrompt}"
+        )
+    }
+
+    private fun logModelMetrics(reqId: String, metrics: CompletionModelMetrics) {
+        val draftAcceptancePercent = if (metrics.draftTokens <= 0) {
+            0
+        } else {
+            (metrics.draftAcceptedTokens * 100L / metrics.draftTokens).toInt()
+        }
+        log().info(
+            "completion.trace req=$reqId phase=model_timing cacheHit=${metrics.cacheHit} " +
+                "cacheTokens=${metrics.cacheTokens} evaluatedTokens=${metrics.evaluatedTokens} " +
+                "promptTokens=${metrics.promptTokens} cacheHitPct=${metrics.cacheHitPercent} " +
+                "promptEvalMs=${metrics.promptEvalMs} predictedTokens=${metrics.predictedTokens} " +
+                "predictedMs=${metrics.predictedMs} draftTokens=${metrics.draftTokens} " +
+                "draftAccepted=${metrics.draftAcceptedTokens} draftAcceptancePct=$draftAcceptancePercent " +
+                "serverCachedTokens=${metrics.serverCachedTokens}"
+        )
+    }
+
+    private fun CharSequence?.lengthOrZero(): Int = this?.length ?: 0
 
     /**
      * 解除熔断并重置失败计数。配置变更、测试连接或手动重试时调用。
